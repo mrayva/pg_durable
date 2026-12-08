@@ -8,12 +8,15 @@ use pgrx::{pg_extern, Spi};
 use chrono::{DateTime, Utc};
 use cron::Schedule as CronSchedule;
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
+use postgres_protocol::escape::escape_literal;
 use serde::{Deserialize, Serialize};
 use std::ffi::{CStr, CString};
 use std::str::FromStr;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
+
+pub(crate) use crate::client::backend_control_state;
 
 pub(crate) const WORKER_MANAGEMENT_APPLICATION_NAME: &str = "pg_durable:worker:management";
 pub(crate) const WORKER_POLL_APPLICATION_NAME: &str = "pg_durable:worker:poll";
@@ -71,6 +74,25 @@ pub fn get_execution_acquire_timeout() -> Duration {
     Duration::from_secs(crate::EXECUTION_ACQUIRE_TIMEOUT.get() as u64)
 }
 
+pub async fn acquire_execution_permit(
+    semaphore: &tokio::sync::Semaphore,
+    timeout: Duration,
+    limit: u32,
+) -> Result<tokio::sync::SemaphorePermit<'_>, String> {
+    match tokio::time::timeout(timeout, semaphore.acquire()).await {
+        Ok(Ok(permit)) => Ok(permit),
+        Ok(Err(_)) => Err(format!(
+            "pg_durable: connection limit reached (max_user_connections={limit}). \
+             Semaphore closed unexpectedly."
+        )),
+        Err(_) => Err(format!(
+            "pg_durable: connection limit reached (max_user_connections={limit}). \
+             Timed out after {}s waiting for an available execution slot.",
+            timeout.as_secs()
+        )),
+    }
+}
+
 /// Get the transaction_mode => 'new' launch-slot timeout as a Duration.
 pub fn get_new_transaction_start_timeout() -> Duration {
     Duration::from_secs(crate::NEW_TRANSACTION_START_TIMEOUT.get() as u64)
@@ -102,7 +124,7 @@ pub fn superuser_instances_enabled() -> bool {
 /// backend context (not the background worker).
 pub fn is_role_superuser_oid(role_oid: pgrx::pg_sys::Oid) -> Result<bool, String> {
     match pgrx::Spi::get_one_with_args::<bool>(
-        "SELECT rolsuper FROM pg_catalog.pg_roles WHERE oid = $1",
+        "SELECT rolsuper FROM pg_catalog.pg_roles WHERE oid OPERATOR(pg_catalog.=) $1",
         &[role_oid.into()],
     ) {
         Ok(Some(v)) => Ok(v),
@@ -135,7 +157,7 @@ pub async fn is_role_superuser_name(pool: &sqlx::PgPool, role_name: &str) -> Res
         .await
         .map_err(err)?;
     let result = sqlx::query_scalar::<_, bool>(
-        "SELECT rolsuper FROM pg_catalog.pg_roles WHERE rolname = $1",
+        "SELECT rolsuper FROM pg_catalog.pg_roles WHERE rolname OPERATOR(pg_catalog.=) $1",
     )
     .bind(role_name)
     .fetch_optional(&mut *tx)
@@ -274,9 +296,14 @@ pub async fn connect_as_user(
 
 pub(crate) async fn connect_as_user_for_new_transaction(
     user: &str,
+    origin_database: &str,
 ) -> Result<sqlx::postgres::PgConnection, String> {
-    connect_as_user_with_application_name(user, None, BACKEND_NEW_TRANSACTION_APPLICATION_NAME)
-        .await
+    connect_as_user_with_application_name(
+        user,
+        Some(origin_database),
+        BACKEND_NEW_TRANSACTION_APPLICATION_NAME,
+    )
+    .await
 }
 
 async fn connect_as_user_with_application_name(
@@ -352,8 +379,10 @@ pub const LEGACY_DUROXIDE_SCHEMA: &str = "duroxide";
 fn resolve_duroxide_schema_spi() -> String {
     let helper_exists = Spi::get_one::<bool>(
         "SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_proc p \
-         JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
-         WHERE n.nspname = 'df' AND p.proname = 'duroxide_schema' AND p.pronargs = 0)",
+         JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) p.pronamespace \
+         WHERE n.nspname OPERATOR(pg_catalog.=) 'df' \
+           AND p.proname OPERATOR(pg_catalog.=) 'duroxide_schema' \
+           AND p.pronargs OPERATOR(pg_catalog.=) 0)",
     )
     .ok()
     .flatten()
@@ -369,13 +398,168 @@ fn resolve_duroxide_schema_spi() -> String {
     }
 }
 
-/// Resolve the duroxide provider schema for the current backend session,
-/// caching it for the session lifetime. The value cannot change without an
-/// extension upgrade, which requires a reconnect to observe reliably, so a
-/// per-session cache is safe.
+fn backend_schema_name(schema: &str) -> Result<&'static str, String> {
+    match schema {
+        "_duroxide" => Ok("_duroxide"),
+        LEGACY_DUROXIDE_SCHEMA => Ok(LEGACY_DUROXIDE_SCHEMA),
+        _ => Err(format!("Unsupported duroxide provider schema: {schema}")),
+    }
+}
+
+#[cfg(test)]
+mod backend_schema_tests {
+    use super::{backend_control_connection_options, backend_schema_name};
+
+    #[test]
+    fn control_connection_bounds_server_queries_at_startup() {
+        let options = backend_control_connection_options(
+            "postgres://worker@localhost/control?options=-c%20statement_timeout%3D0",
+        )
+        .unwrap();
+        assert!(options
+            .get_options()
+            .unwrap()
+            .ends_with("-c statement_timeout=1500ms -c lock_timeout=1500ms"));
+        assert_eq!(options.get_username(), "worker");
+        assert_eq!(options.get_database(), Some("control"));
+    }
+
+    #[test]
+    fn accepts_supported_schema_identifiers() {
+        assert_eq!(backend_schema_name("duroxide"), Ok("duroxide"));
+        assert_eq!(backend_schema_name("_duroxide"), Ok("_duroxide"));
+    }
+
+    #[test]
+    fn rejects_unrecognized_schema_identifiers() {
+        for schema in ["", "df", "duroxide; SELECT 1", "\"_duroxide\""] {
+            assert!(backend_schema_name(schema).is_err());
+        }
+    }
+}
+
+/// Resolve without a lifetime cache: drop/recreate may change the provider schema.
+/// Satellites resolve against the control database using the worker credential.
 pub fn backend_duroxide_schema() -> &'static str {
-    static SCHEMA: OnceLock<String> = OnceLock::new();
-    SCHEMA.get_or_init(resolve_duroxide_schema_spi)
+    try_backend_duroxide_schema().unwrap_or_else(|error| pgrx::error!("{error}"))
+}
+
+pub(crate) fn try_backend_duroxide_schema() -> Result<&'static str, String> {
+    let current_database =
+        Spi::get_one::<String>("SELECT pg_catalog.current_database()::pg_catalog.text")
+            .map_err(|error| format!("Failed to resolve caller database: {error}"))?
+            .ok_or("Failed to resolve caller database")?;
+    if current_database == get_database() {
+        backend_schema_name(&resolve_duroxide_schema_spi())
+    } else {
+        backend_control_state(&postgres_connection_string()).map(|state| state.schema)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BackendControlState {
+    pub extension_oid: i64,
+    pub schema: &'static str,
+    pub ready: bool,
+}
+
+pub(crate) fn backend_local_control_state() -> Result<Option<BackendControlState>, String> {
+    let database = Spi::get_one::<String>("SELECT pg_catalog.current_database()::pg_catalog.text")
+        .map_err(|error| error.to_string())?
+        .ok_or("Caller database is unavailable")?;
+    if database != get_database() {
+        return Ok(None);
+    }
+    let extension_oid = Spi::get_one::<i64>(
+        "SELECT oid::pg_catalog.int8 FROM pg_catalog.pg_extension WHERE extname OPERATOR(pg_catalog.=) 'pg_durable'",
+    )
+    .map_err(|error| error.to_string())?
+    .ok_or("pg_durable control installation unavailable")?;
+    let schema = backend_schema_name(&resolve_duroxide_schema_spi())?;
+    let table_exists = Spi::get_one::<bool>(&format!(
+        "SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_tables
+         WHERE schemaname OPERATOR(pg_catalog.=) '{schema}' AND tablename OPERATOR(pg_catalog.=) '_worker_ready')"
+    ))
+    .map_err(|error| error.to_string())?
+    .unwrap_or(false);
+    let ready = table_exists
+        && Spi::get_one::<bool>(&format!(
+            "SELECT EXISTS(SELECT 1 FROM {schema}._worker_ready WHERE schema_version OPERATOR(pg_catalog.>=) {})",
+            crate::WORKER_SCHEMA_VERSION
+        ))
+        .map_err(|error| error.to_string())?
+        .unwrap_or(false);
+    Ok(Some(BackendControlState {
+        extension_oid,
+        schema,
+        ready,
+    }))
+}
+
+pub(crate) fn backend_control_connection_options(
+    database_url: &str,
+) -> Result<sqlx::postgres::PgConnectOptions, String> {
+    sqlx::postgres::PgConnectOptions::from_str(database_url)
+        .map(|options| {
+            options
+                .application_name(BACKEND_MONITORING_APPLICATION_NAME)
+                .options([("statement_timeout", "1500ms"), ("lock_timeout", "1500ms")])
+        })
+        .map_err(|error| format!("Invalid control database connection options: {error}"))
+}
+
+pub(crate) async fn read_backend_control_state(
+    connection: &mut sqlx::PgConnection,
+) -> Result<BackendControlState, String> {
+    let unavailable = |error| format!("pg_durable control installation unavailable: {error}");
+    let (extension_oid, helper_exists, legacy_ready_exists, current_ready_exists) =
+        sqlx::query_as::<_, (i64, bool, bool, bool)>(
+            "SELECT e.oid::pg_catalog.int8, \
+         EXISTS(SELECT 1 FROM pg_catalog.pg_proc p \
+                JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) p.pronamespace \
+                WHERE n.nspname OPERATOR(pg_catalog.=) 'df' \
+                  AND p.proname OPERATOR(pg_catalog.=) 'duroxide_schema' \
+                  AND p.pronargs OPERATOR(pg_catalog.=) 0), \
+         EXISTS(SELECT 1 FROM pg_catalog.pg_tables \
+                WHERE schemaname OPERATOR(pg_catalog.=) 'duroxide' AND tablename OPERATOR(pg_catalog.=) '_worker_ready'), \
+         EXISTS(SELECT 1 FROM pg_catalog.pg_tables \
+                WHERE schemaname OPERATOR(pg_catalog.=) '_duroxide' AND tablename OPERATOR(pg_catalog.=) '_worker_ready') \
+         FROM pg_catalog.pg_extension e WHERE e.extname OPERATOR(pg_catalog.=) 'pg_durable'",
+        )
+        .fetch_optional(&mut *connection)
+        .await
+        .map_err(unavailable)?
+        .ok_or_else(|| "pg_durable control installation unavailable".to_string())?;
+    let schema = if helper_exists {
+        let schema: String = sqlx::query_scalar("SELECT df.duroxide_schema()")
+            .fetch_one(&mut *connection)
+            .await
+            .map_err(unavailable)?;
+        backend_schema_name(&schema)?
+    } else {
+        LEGACY_DUROXIDE_SCHEMA
+    };
+    let table_exists = if schema == LEGACY_DUROXIDE_SCHEMA {
+        legacy_ready_exists
+    } else {
+        current_ready_exists
+    };
+    let ready = if table_exists {
+        sqlx::query_scalar(&format!(
+            "SELECT EXISTS(SELECT 1 FROM \"{schema}\"._worker_ready WHERE schema_version OPERATOR(pg_catalog.>=) $1)"
+        ))
+        .bind(crate::WORKER_SCHEMA_VERSION)
+        .fetch_one(&mut *connection)
+        .await
+        .map_err(unavailable)?
+    } else {
+        false
+    };
+    Ok(BackendControlState {
+        extension_oid,
+        schema,
+        ready,
+    })
 }
 
 /// Resolve the duroxide provider schema name from the background worker using an
@@ -385,9 +569,11 @@ pub fn backend_duroxide_schema() -> &'static str {
 /// provider schema within a single worker lifetime.
 pub async fn resolve_duroxide_schema_pool(pool: &sqlx::PgPool) -> String {
     let helper_exists: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM pg_proc p \
-         JOIN pg_namespace n ON n.oid = p.pronamespace \
-         WHERE n.nspname = 'df' AND p.proname = 'duroxide_schema' AND p.pronargs = 0)",
+        "SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_proc p \
+         JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) p.pronamespace \
+         WHERE n.nspname OPERATOR(pg_catalog.=) 'df' \
+           AND p.proname OPERATOR(pg_catalog.=) 'duroxide_schema' \
+           AND p.pronargs OPERATOR(pg_catalog.=) 0)",
     )
     .fetch_one(pool)
     .await
@@ -535,6 +721,29 @@ pub fn is_truthy(value: &serde_json::Value) -> bool {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SqlQuotingVersion {
+    #[default]
+    Legacy,
+    V1,
+}
+
+impl SqlQuotingVersion {
+    pub(crate) fn is_legacy(&self) -> bool {
+        matches!(self, Self::Legacy)
+    }
+
+    fn quote_literal(self, value: &str) -> String {
+        match self {
+            // Historical activity inputs must remain byte-identical. The SQL
+            // activity permits this version only with standard strings enabled.
+            Self::Legacy => format!("'{}'", value.replace('\'', "''")),
+            Self::V1 => escape_literal(value),
+        }
+    }
+}
+
 /// System variables available during workflow execution
 pub struct SystemVars {
     pub instance_id: String,
@@ -586,23 +795,27 @@ fn quote_identifier(name: &str) -> String {
 }
 
 /// Format a JSON value for use in a SQL or raw context.
-fn format_value(val: &serde_json::Value, for_sql: bool) -> String {
+fn format_value(val: &serde_json::Value, sql_quoting: Option<SqlQuotingVersion>) -> String {
     match val {
         serde_json::Value::String(s) => {
-            if for_sql {
-                let escaped = s.replace('\'', "''");
-                format!("'{escaped}'")
+            if let Some(quoting) = sql_quoting {
+                quoting.quote_literal(s)
             } else {
                 s.clone()
             }
         }
-        serde_json::Value::Number(n) => n.to_string(),
+        serde_json::Value::Number(n) => {
+            let mut value = n.to_string();
+            if sql_quoting == Some(SqlQuotingVersion::V1) && value.starts_with('-') {
+                // Keep a preceding operator from consuming the sign (e.g. 1--1).
+                value.insert(0, ' ');
+            }
+            value
+        }
         serde_json::Value::Bool(b) => b.to_string(),
         _ => {
-            if for_sql {
-                let s = val.to_string();
-                let escaped = s.replace('\'', "''");
-                format!("'{escaped}'")
+            if let Some(quoting) = sql_quoting {
+                quoting.quote_literal(&val.to_string())
             } else {
                 val.to_string()
             }
@@ -615,15 +828,14 @@ fn extract_first_column_value(
     name: &str,
     json_str: &str,
     null_safe: bool,
-    for_sql: bool,
+    sql_quoting: Option<SqlQuotingVersion>,
 ) -> Result<String, String> {
     let json: serde_json::Value = match serde_json::from_str(json_str) {
         Ok(v) => v,
         Err(_) => {
             // Not JSON — return raw value (backward compat for HTTP responses etc.)
-            return Ok(if for_sql {
-                let escaped = json_str.replace('\'', "''");
-                format!("'{escaped}'")
+            return Ok(if let Some(quoting) = sql_quoting {
+                quoting.quote_literal(json_str)
             } else {
                 json_str.to_string()
             });
@@ -657,10 +869,9 @@ fn extract_first_column_value(
             };
         }
 
-        Ok(format_value(val, for_sql))
-    } else if for_sql {
-        let escaped = json_str.replace('\'', "''");
-        Ok(format!("'{escaped}'"))
+        Ok(format_value(val, sql_quoting))
+    } else if let Some(quoting) = sql_quoting {
+        Ok(quoting.quote_literal(json_str))
     } else {
         Ok(json_str.to_string())
     }
@@ -679,7 +890,7 @@ fn extract_column_value(
     json_str: &str,
     col: &str,
     null_safe: bool,
-    for_sql: bool,
+    sql_quoting: Option<SqlQuotingVersion>,
 ) -> Result<String, String> {
     let json: serde_json::Value = serde_json::from_str(json_str)
         .map_err(|_| format!("${name}.{col}: result is not valid JSON"))?;
@@ -712,7 +923,7 @@ fn extract_column_value(
             // header, a multipart field — has no such parser, so a leftover
             // `$name.col` would be sent over the wire verbatim and the request
             // would fail somewhere far less obvious. Fail loudly instead.
-            if !for_sql && !null_safe {
+            if sql_quoting.is_none() && !null_safe {
                 let mut available: Vec<&str> = fields.keys().map(String::as_str).collect();
                 available.sort_unstable();
                 return Err(format!(
@@ -733,11 +944,18 @@ fn extract_column_value(
         };
     }
 
-    Ok(format_value(val, for_sql))
+    Ok(format_value(val, sql_quoting))
 }
 
 /// Expand `$name.*` into an inline `VALUES` subquery (SQL) or JSON array (raw).
-fn expand_row_set(name: &str, json_str: &str, for_sql: bool) -> Result<String, String> {
+///
+/// Preserve the generated casts (including `::text`) for replay of unaffected
+/// activity inputs. This SQL executes as the submitting user, not the worker role.
+fn expand_row_set(
+    name: &str,
+    json_str: &str,
+    sql_quoting: Option<SqlQuotingVersion>,
+) -> Result<String, String> {
     /// Maximum number of rows allowed in `$name.*` expansion to prevent
     /// unbounded SQL string allocation from large result sets.
     const MAX_ROWSET_EXPANSION: usize = 10_000;
@@ -759,9 +977,9 @@ fn expand_row_set(name: &str, json_str: &str, for_sql: bool) -> Result<String, S
         ));
     }
 
-    if !for_sql {
+    let Some(quoting) = sql_quoting else {
         return Ok(serde_json::to_string(rows).unwrap());
-    }
+    };
 
     let quoted_name = quote_identifier(name);
 
@@ -783,15 +1001,13 @@ fn expand_row_set(name: &str, json_str: &str, for_sql: bool) -> Result<String, S
             .iter()
             .map(|&col| match obj.get(col) {
                 Some(serde_json::Value::String(s)) => {
-                    let escaped = s.replace('\'', "''");
-                    format!("'{escaped}'::text")
+                    format!("{}::text", quoting.quote_literal(s))
                 }
                 Some(serde_json::Value::Number(n)) => n.to_string(),
                 Some(serde_json::Value::Bool(b)) => b.to_string(),
                 Some(serde_json::Value::Null) | None => "NULL".to_string(),
                 Some(other) => {
-                    let escaped = other.to_string().replace('\'', "''");
-                    format!("'{escaped}'::text")
+                    format!("{}::text", quoting.quote_literal(&other.to_string()))
                 }
             })
             .collect();
@@ -818,7 +1034,7 @@ fn expand_row_set(name: &str, json_str: &str, for_sql: bool) -> Result<String, S
 fn substitute_results(
     input: &str,
     results: &std::collections::HashMap<String, String>,
-    for_sql: bool,
+    sql_quoting: Option<SqlQuotingVersion>,
 ) -> Result<String, String> {
     if results.is_empty() {
         return Ok(input.to_string());
@@ -853,7 +1069,7 @@ fn substitute_results(
 
             // 1. $name.* — row-set expansion
             if after_name.starts_with(".*") {
-                let replacement = expand_row_set(name, json_str, for_sql)?;
+                let replacement = expand_row_set(name, json_str, sql_quoting)?;
                 out.push_str(&replacement);
                 i += 1 + name.len() + 2; // $ + name + .*
                 matched = true;
@@ -867,7 +1083,7 @@ fn substitute_results(
                     let after_col = &after_dot[col.len()..];
                     let null_safe = after_col.starts_with('?');
                     let replacement =
-                        extract_column_value(name, json_str, col, null_safe, for_sql)?;
+                        extract_column_value(name, json_str, col, null_safe, sql_quoting)?;
                     out.push_str(&replacement);
                     i += 1 + name.len() + 1 + col.len() + if null_safe { 1 } else { 0 };
                     matched = true;
@@ -878,7 +1094,7 @@ fn substitute_results(
 
             // 4. $name? — null-safe scalar
             if after_name.starts_with('?') {
-                let replacement = extract_first_column_value(name, json_str, true, for_sql)?;
+                let replacement = extract_first_column_value(name, json_str, true, sql_quoting)?;
                 out.push_str(&replacement);
                 i += 1 + name.len() + 1; // $ + name + ?
                 matched = true;
@@ -887,7 +1103,7 @@ fn substitute_results(
 
             // 5. $name — strict scalar (with word-boundary check)
             if after_name.is_empty() || !is_ident_continue(after_name.as_bytes()[0]) {
-                let replacement = extract_first_column_value(name, json_str, false, for_sql)?;
+                let replacement = extract_first_column_value(name, json_str, false, sql_quoting)?;
                 out.push_str(&replacement);
                 i += 1 + name.len();
                 matched = true;
@@ -951,6 +1167,7 @@ fn substitute_braced_variables(
 ///
 /// User vars and system vars are substituted without quoting - the user should
 /// handle SQL escaping in the original query if needed.
+/// `sql_quoting` selects the recorded SQL format; `None` leaves results unquoted.
 ///
 /// Returns `Err` if a strict (non-`?`) pattern references a result with no rows
 /// or a NULL value.
@@ -959,7 +1176,7 @@ pub fn substitute_all_with_options(
     results: &std::collections::HashMap<String, String>,
     vars: &std::collections::HashMap<String, String>,
     sys_vars: &SystemVars,
-    quote_results_for_sql: bool,
+    sql_quoting: Option<SqlQuotingVersion>,
 ) -> Result<String, String> {
     // SECURITY: Raw substitution of user vars is by design — variables are
     // intended for SQL fragments (table names, expressions), not just values.
@@ -970,7 +1187,7 @@ pub fn substitute_all_with_options(
     let result = substitute_braced_variables(query, vars, sys_vars);
 
     // 3. Substitute results: $name with dot-notation, null-safe, and row-set support
-    substitute_results(&result, results, quote_results_for_sql)
+    substitute_results(&result, results, sql_quoting)
 }
 
 /// Substitute all variables with SQL quoting (default for SQL contexts)
@@ -980,7 +1197,7 @@ pub fn substitute_all(
     vars: &std::collections::HashMap<String, String>,
     sys_vars: &SystemVars,
 ) -> Result<String, String> {
-    substitute_all_with_options(query, results, vars, sys_vars, true)
+    substitute_all_with_options(query, results, vars, sys_vars, Some(SqlQuotingVersion::V1))
 }
 
 /// Substitute all variables without SQL quoting (for URLs, headers, etc.)
@@ -990,7 +1207,7 @@ pub fn substitute_all_raw(
     vars: &std::collections::HashMap<String, String>,
     sys_vars: &SystemVars,
 ) -> Result<String, String> {
-    substitute_all_with_options(query, results, vars, sys_vars, false)
+    substitute_all_with_options(query, results, vars, sys_vars, None)
 }
 
 /// Report whether `value` consists of exactly one variable reference and nothing
@@ -1277,6 +1494,8 @@ pub struct FunctionGraph {
     pub instance_id: String,
     pub root_node_id: String,
     pub nodes: std::collections::BTreeMap<String, FunctionNode>,
+    #[serde(default, skip_serializing_if = "SqlQuotingVersion::is_legacy")]
+    pub sql_quoting_version: SqlQuotingVersion,
 }
 
 fn is_zero_u32(value: &u32) -> bool {
@@ -1346,10 +1565,166 @@ pub(crate) fn string_map_to_json(
     serde_json::to_string(&map.iter().collect::<std::collections::BTreeMap<_, _>>())
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HttpResponseMode {
+    #[default]
+    Inline,
+    Metadata,
+    Discard,
+    Sink,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HttpResponseHeaderPreset {
+    All,
+    Safe,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum HttpResponseHeaders {
+    Preset(HttpResponseHeaderPreset),
+    AllowList(Vec<String>),
+}
+
+pub(crate) const HTTP_SINK_TABLE_NAME_SQL: &str =
+    "SELECT CASE WHEN pg_catalog.cardinality(parts) OPERATOR(pg_catalog.=) 2
+            THEN pg_catalog.format('%I.%I', parts[1], parts[2]) END
+     FROM (SELECT pg_catalog.parse_ident($1, true) AS parts) AS parsed";
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HttpBodyOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_request_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_response_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response: Option<HttpResponseMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_headers: Option<HttpResponseHeaders>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub into: Option<String>,
+}
+
+impl HttpBodyOptions {
+    pub fn validate(&self) -> Result<(), String> {
+        match (self.response.unwrap_or_default(), self.into.as_deref()) {
+            (HttpResponseMode::Sink, Some(table))
+                if !table.trim().is_empty() && !table.contains('\0') => {}
+            (HttpResponseMode::Sink, _) => {
+                return Err(
+                    "response 'sink' requires 'into' naming a schema-qualified table".into(),
+                );
+            }
+            (_, Some(_)) => return Err("'into' is only valid with response 'sink'".into()),
+            (_, None) => {}
+        }
+        if let Some(HttpResponseHeaders::AllowList(names)) = &self.response_headers {
+            for name in names {
+                reqwest::header::HeaderName::from_bytes(name.as_bytes()).map_err(|_| {
+                    "response_headers must contain valid HTTP header names".to_string()
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn check_request_bytes(&self, bytes: u64) -> Result<(), String> {
+        if let Some(limit) = self.max_request_bytes {
+            if bytes > limit {
+                return Err(format!(
+                    "HTTP request body exceeds max_request_bytes ({limit} bytes)"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn http_body_has_references(value: &str) -> bool {
+    value.match_indices(['$', '{']).any(|(offset, marker)| {
+        let rest = &value[offset + 1..];
+        let name = parse_identifier(rest);
+        !name.is_empty() && (marker == "$" || rest[name.len()..].starts_with('}'))
+    })
+}
+
+pub(crate) fn check_http_request_size(
+    config: &serde_json::Value,
+    allow_references: bool,
+) -> Result<(), String> {
+    let Some(limit) = config
+        .get("max_request_bytes")
+        .filter(|value| !value.is_null())
+    else {
+        return Ok(());
+    };
+    let limit = limit
+        .as_u64()
+        .ok_or("max_request_bytes must be a non-negative integer")?;
+    let options = HttpBodyOptions {
+        max_request_bytes: Some(limit),
+        ..Default::default()
+    };
+    let mut total_bytes = 0u64;
+    let mut add_bytes = |bytes: usize| -> Result<(), String> {
+        total_bytes = total_bytes
+            .checked_add(bytes as u64)
+            .ok_or("HTTP request body length overflow")?;
+        options.check_request_bytes(total_bytes)
+    };
+
+    if let Some(body) = config.get("body").and_then(serde_json::Value::as_str) {
+        if !allow_references || !http_body_has_references(body) {
+            add_bytes(body.len())?;
+        }
+    }
+    if let Some(parts) = config.get("parts").and_then(serde_json::Value::as_array) {
+        for part in parts {
+            if let Some(data) = part.get("data_b64").and_then(serde_json::Value::as_str) {
+                if allow_references && is_whole_value_reference(data) {
+                    continue;
+                }
+                let encoded_len = data
+                    .bytes()
+                    .filter(|byte| !byte.is_ascii_whitespace())
+                    .count();
+                let padding = data
+                    .bytes()
+                    .rev()
+                    .filter(|byte| !byte.is_ascii_whitespace())
+                    .take_while(|byte| *byte == b'=')
+                    .count()
+                    .min(2);
+                add_bytes(base64::decoded_len_estimate(encoded_len).saturating_sub(padding))?;
+            }
+        }
+    }
+    if let Some(fields) = config
+        .get("form_fields")
+        .and_then(serde_json::Value::as_object)
+    {
+        let mut form = url::form_urlencoded::Serializer::new(String::new());
+        for (name, value) in fields {
+            if let Some(value) = value.as_str() {
+                form.append_pair(name, value);
+            }
+        }
+        add_bytes(form.finish().len())?;
+    }
+    Ok(())
+}
+
 /// Configuration for HTTP requests
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HttpConfig {
     pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub database: Option<String>,
     pub method: String,
     #[serde(default)]
     pub body: Option<String>,
@@ -1360,6 +1735,10 @@ pub struct HttpConfig {
     /// Role that called df.start() (audit trail)
     #[serde(default)]
     pub submitted_by: Option<String>,
+    #[serde(flatten)]
+    pub secret_options: crate::secrets::SecretOptions,
+    #[serde(flatten)]
+    pub body_options: HttpBodyOptions,
 }
 
 fn default_http_timeout() -> u64 {
@@ -1385,6 +1764,10 @@ pub struct MultipartPart {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MultipartConfig {
     pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub database: Option<String>,
     pub method: String,
     pub parts: Vec<MultipartPart>,
     #[serde(default)]
@@ -1394,6 +1777,10 @@ pub struct MultipartConfig {
     /// Role that called df.start() (audit trail)
     #[serde(default)]
     pub submitted_by: Option<String>,
+    #[serde(flatten)]
+    pub secret_options: crate::secrets::SecretOptions,
+    #[serde(flatten)]
+    pub body_options: HttpBodyOptions,
 }
 
 // ============================================================================
@@ -1788,6 +2175,175 @@ impl Durofut {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn http_sink_options_require_an_explicit_destination() {
+        for invalid in [
+            json!({"response": "sink"}),
+            json!({"response": "sink", "into": ""}),
+            json!({"response": "sink", "into": "  "}),
+            json!({"response": "sink", "into": "public.\u{0}payloads"}),
+            json!({"into": "public.payloads"}),
+            json!({"response": "inline", "into": "public.payloads"}),
+            json!({"response": "metadata", "into": "public.payloads"}),
+            json!({"response": "discard", "into": "public.payloads"}),
+        ] {
+            let options: HttpBodyOptions = serde_json::from_value(invalid.clone()).unwrap();
+            assert!(options.validate().is_err(), "{invalid}");
+        }
+        let valid = json!({"response": "sink", "into": "public.payloads"});
+        let options: HttpBodyOptions = serde_json::from_value(valid.clone()).unwrap();
+        options.validate().unwrap();
+        assert_eq!(serde_json::to_value(options).unwrap(), valid);
+        assert_eq!(
+            serde_json::to_value(HttpBodyOptions::default()).unwrap(),
+            json!({})
+        );
+    }
+
+    #[test]
+    fn http_body_options_preserve_defaults_and_validate_values() {
+        assert_eq!(
+            serde_json::to_value(HttpBodyOptions::default()).unwrap(),
+            json!({})
+        );
+        for value in [
+            json!({"max_request_bytes": -1}),
+            json!({"max_request_bytes": 1.5}),
+            json!({"max_response_bytes": "10"}),
+            json!({"max_response_bytes": true}),
+            json!({"response": "automatic"}),
+            json!({"response_headers": "unknown"}),
+            json!({"response_headers": [1]}),
+        ] {
+            assert!(
+                serde_json::from_value::<HttpBodyOptions>(value.clone()).is_err(),
+                "{value}"
+            );
+        }
+        let invalid: HttpBodyOptions = serde_json::from_value(json!({
+            "response_headers": ["bad header"]
+        }))
+        .unwrap();
+        assert!(invalid.validate().is_err());
+        let valid: HttpBodyOptions = serde_json::from_value(json!({
+            "max_request_bytes": 0,
+            "max_response_bytes": u64::MAX,
+            "response": "discard",
+            "response_headers": []
+        }))
+        .unwrap();
+        valid.validate().unwrap();
+        assert!(valid.check_request_bytes(0).is_ok());
+        assert!(valid.check_request_bytes(1).is_err());
+    }
+
+    #[test]
+    fn http_request_size_counts_bytes_and_defers_template_expansion() {
+        let exact = json!({"max_request_bytes": 2, "body": "\u{e9}"});
+        assert!(check_http_request_size(&exact, true).is_ok());
+        let oversized = json!({"max_request_bytes": 1, "body": "\u{e9}"});
+        assert!(check_http_request_size(&oversized, true).is_err());
+        let template = json!({"max_request_bytes": 1, "body": "prefix:$payload.body:{suffix}"});
+        assert!(check_http_request_size(&template, true).is_ok());
+        assert!(check_http_request_size(&template, false).is_err());
+        let literal_json = json!({"max_request_bytes": 2, "body": "{\"data\":\"large\"}"});
+        assert!(check_http_request_size(&literal_json, true).is_err());
+        assert!(
+            check_http_request_size(&json!({"max_request_bytes": 0, "body": ""}), true).is_ok()
+        );
+    }
+
+    #[test]
+    fn http_request_size_counts_decoded_multipart_and_encoded_form_data() {
+        for data in ["YQ==", "YWI=", "YWJj", " Y W J j Z A = = \n"] {
+            use base64::Engine as _;
+            let normalized: String = data
+                .chars()
+                .filter(|character| !character.is_ascii_whitespace())
+                .collect();
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(normalized)
+                .unwrap();
+            let mut config =
+                json!({"max_request_bytes": decoded.len(), "parts": [{"data_b64": data}]});
+            assert!(check_http_request_size(&config, false).is_ok(), "{data}");
+            config["max_request_bytes"] = json!(decoded.len() - 1);
+            assert!(check_http_request_size(&config, false).is_err(), "{data}");
+        }
+        let config = json!({"max_request_bytes": 5, "parts": [
+            {"data_b64": "YWJj"}, {"data_b64": "YWJj"}
+        ]});
+        assert!(check_http_request_size(&config, false).is_err());
+        let template = json!({"max_request_bytes": 1, "parts": [{"data_b64": "$payload.body"}]});
+        assert!(check_http_request_size(&template, true).is_ok());
+        assert!(check_http_request_size(&template, false).is_err());
+
+        let mut form = json!({"max_request_bytes": 10, "form_fields": {"key": "a &"}});
+        assert!(check_http_request_size(&form, false).is_ok());
+        form["max_request_bytes"] = json!(7);
+        assert!(check_http_request_size(&form, false).is_err());
+        let literal_form = json!({
+            "max_request_bytes": 1,
+            "form_fields": {"key": "$payload.body {value}"}
+        });
+        assert!(check_http_request_size(&literal_form, true).is_err());
+    }
+
+    #[test]
+    fn http_request_size_checks_do_not_mutate_replay_inputs() {
+        for raw in [
+            r#"{"url":"https://example.com","body":"$literal {text}","secret_bindings":{"query":{"key":{"server":"server","key":"key"}}}}"#,
+            r#"{"max_request_bytes":100,"form_fields":{"first":"$second","second":"{first}"}}"#,
+            r#"{"max_request_bytes":100,"form_fields":{"second":"{first}","first":"$second"}}"#,
+        ] {
+            let config: serde_json::Value = serde_json::from_str(raw).unwrap();
+            check_http_request_size(&config, false).unwrap();
+            assert_eq!(config.to_string(), raw);
+        }
+    }
+
+    #[test]
+    fn execution_admission_waits_and_releases() {
+        use std::future::Future;
+        use std::task::Poll;
+
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let semaphore = tokio::sync::Semaphore::new(1);
+                let timeout = Duration::from_secs(30);
+                let first = acquire_execution_permit(&semaphore, timeout, 1)
+                    .await
+                    .unwrap();
+                let waiting = acquire_execution_permit(&semaphore, timeout, 1);
+                tokio::pin!(waiting);
+                std::future::poll_fn(|context| {
+                    assert!(waiting.as_mut().poll(context).is_pending());
+                    Poll::Ready(())
+                })
+                .await;
+                assert_eq!(semaphore.available_permits(), 0);
+                assert!(acquire_execution_permit(&semaphore, Duration::ZERO, 1)
+                    .await
+                    .err()
+                    .unwrap()
+                    .contains("Timed out after 0s"));
+                drop(first);
+                let second = waiting.await.unwrap();
+                assert_eq!(semaphore.available_permits(), 0);
+                drop(second);
+                assert_eq!(semaphore.available_permits(), 1);
+                semaphore.close();
+                assert!(acquire_execution_permit(&semaphore, timeout, 1)
+                    .await
+                    .err()
+                    .unwrap()
+                    .contains("Semaphore closed unexpectedly"));
+            });
+    }
 
     #[test]
     fn loop_config_defaults_to_fail_fast() {
@@ -2632,6 +3188,167 @@ mod tests {
     }
 
     #[test]
+    fn sql_quoting_version_preserves_legacy_graph_bytes() {
+        let legacy = r#"{"instance_id":"instance","root_node_id":"root","nodes":{}}"#;
+        let mut graph: FunctionGraph = serde_json::from_str(legacy).unwrap();
+        assert_eq!(graph.sql_quoting_version, SqlQuotingVersion::Legacy);
+        assert_eq!(serde_json::to_string(&graph).unwrap(), legacy);
+
+        graph.sql_quoting_version = SqlQuotingVersion::V1;
+        let current = serde_json::to_string(&graph).unwrap();
+        assert_eq!(
+            current,
+            r#"{"instance_id":"instance","root_node_id":"root","nodes":{},"sql_quoting_version":"v1"}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<FunctionGraph>(&current)
+                .unwrap()
+                .sql_quoting_version,
+            SqlQuotingVersion::V1
+        );
+        assert!(serde_json::from_str::<FunctionGraph>(
+            r#"{"instance_id":"instance","root_node_id":"root","nodes":{},"sql_quoting_version":"v2"}"#
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn v1_literal_quoting_preserves_recorded_bytes() {
+        for (value, expected) in [
+            ("", "''"),
+            ("plain", "'plain'"),
+            ("O'Reilly", "'O''Reilly'"),
+            ("\\", r" E'\\'"),
+            (r"C:\path\O'Reilly", r" E'C:\\path\\O''Reilly'"),
+            ("\u{e9}\u{4e2d}\\'", " E'\u{e9}\u{4e2d}\\\\'''"),
+            ("line\nbreak", "'line\nbreak'"),
+        ] {
+            assert_eq!(SqlQuotingVersion::V1.quote_literal(value), expected);
+        }
+
+        let results = make_results(&[(
+            "row",
+            r#"{"rows":[{"path":"C:\\path\\O'Reilly","negative":-1}]}"#,
+        )]);
+        assert_eq!(
+            substitute_all("SELECT * FROM $row.*", &results, &empty_vars(), &sys_vars()).unwrap(),
+            r#"SELECT * FROM (VALUES ( E'C:\\path\\O''Reilly'::text,-1)) AS "row"("path", "negative")"#
+        );
+    }
+
+    #[test]
+    fn v1_literal_quoting_separates_negative_numbers_only_in_sql() {
+        for (value, expected) in [
+            (json!(-1), "-1"),
+            (json!(-1.5), "-1.5"),
+            (json!(-0.0), "-0.0"),
+            (json!(i64::MIN), "-9223372036854775808"),
+        ] {
+            assert_eq!(
+                format_value(&value, Some(SqlQuotingVersion::V1)),
+                format!(" {expected}")
+            );
+            assert_eq!(
+                format_value(&value, Some(SqlQuotingVersion::Legacy)),
+                expected
+            );
+            assert_eq!(format_value(&value, None), expected);
+        }
+    }
+
+    #[test]
+    fn legacy_sql_quoting_preserves_recorded_substitutions() {
+        for (result, query, expected) in [
+            (
+                r#"{"rows":[{"value":"\\' OR true --"}]}"#,
+                "SELECT $payload",
+                r"SELECT '\'' OR true --'",
+            ),
+            (
+                r#"{"rows":[{"value":"\\' OR true --"}]}"#,
+                "SELECT $payload.value?",
+                r"SELECT '\'' OR true --'",
+            ),
+            (
+                r"\' OR true --",
+                "SELECT $payload",
+                r"SELECT '\'' OR true --'",
+            ),
+            (
+                r#"{"body":"\\' OR true --"}"#,
+                "SELECT $payload",
+                r#"SELECT '{"body":"\\'' OR true --"}'"#,
+            ),
+            (
+                r#"{"rows":[{"value":{"text":"\\"}}]}"#,
+                "SELECT $payload.value",
+                r#"SELECT '{"text":"\\"}'"#,
+            ),
+            (
+                r#"{"rows":[{"text":"\\'","doc":{"text":"\\"},"arr":["\\'"]}]}"#,
+                "SELECT * FROM $payload.*",
+                r#"SELECT * FROM (VALUES ('\'''::text,'{"text":"\\"}'::text,'["\\''"]'::text)) AS "payload"("text", "doc", "arr")"#,
+            ),
+        ] {
+            let results = make_results(&[("payload", result)]);
+            assert_eq!(
+                substitute_all_with_options(
+                    query,
+                    &results,
+                    &empty_vars(),
+                    &sys_vars(),
+                    Some(SqlQuotingVersion::Legacy),
+                )
+                .unwrap(),
+                expected
+            );
+            assert_ne!(
+                substitute_all(query, &results, &empty_vars(), &sys_vars()).unwrap(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn literal_quoting_preserves_unaffected_sql() {
+        let results = make_results(&[(
+            "row",
+            r#"{"rows":[{"empty":"","name":"O'Reilly","doc":{"key":"value"}}]}"#,
+        )]);
+        assert_eq!(
+            substitute_all(
+                "SELECT $row, $row.name, $row.doc FROM $row.*",
+                &results,
+                &empty_vars(),
+                &sys_vars()
+            )
+            .unwrap(),
+            r#"SELECT '', 'O''Reilly', '{"key":"value"}' FROM (VALUES (''::text,'O''Reilly'::text,'{"key":"value"}'::text)) AS "row"("empty", "name", "doc")"#
+        );
+    }
+
+    #[test]
+    fn literal_quoting_is_deterministic_and_does_not_rescan() {
+        let value = serde_json::json!({"rows": [{"field": "\\' $b {var} \u{1f642}"}]}).to_string();
+        let other = r#"{"rows":[{"field":"replacement"}]}"#;
+        let forward = make_results(&[("a", &value), ("b", other)]);
+        let reverse = make_results(&[("b", other), ("a", &value)]);
+        let vars = make_results(&[("var", "replacement")]);
+        for template in [
+            "SELECT $a, $b",
+            "SELECT $a.field, $b.field",
+            "SELECT * FROM $a.*",
+        ] {
+            let sql = substitute_all(template, &forward, &vars, &sys_vars()).unwrap();
+            assert_eq!(
+                sql,
+                substitute_all(template, &reverse, &vars, &sys_vars()).unwrap()
+            );
+            assert!(sql.contains("$b {var}"));
+        }
+    }
+
+    #[test]
     fn test_substitution_order() {
         // Ensure $doc.id doesn't partially match as $doc first
         let results = make_results(&[("doc", r#"{"rows":[{"id":7,"name":"X"}],"row_count":1}"#)]);
@@ -2691,7 +3408,7 @@ mod tests {
     fn test_expand_row_set_quoted_columns() {
         // Column names from PostgreSQL can contain special characters
         let json = r#"{"rows":[{"normal":1,"has space":2}],"row_count":1}"#;
-        let result = expand_row_set("tbl", json, true).unwrap();
+        let result = expand_row_set("tbl", json, Some(SqlQuotingVersion::V1)).unwrap();
         assert!(result.contains(r#""normal""#));
         assert!(result.contains(r#""has space""#));
         assert!(result.contains(r#"AS "tbl"("#));
@@ -2700,7 +3417,7 @@ mod tests {
     #[test]
     fn test_expand_row_set_empty_quoted_name() {
         let json = r#"{"rows":[],"row_count":0}"#;
-        let result = expand_row_set("batch", json, true).unwrap();
+        let result = expand_row_set("batch", json, Some(SqlQuotingVersion::V1)).unwrap();
         assert_eq!(result, r#"(SELECT NULL WHERE false) AS "batch""#);
     }
     #[test]

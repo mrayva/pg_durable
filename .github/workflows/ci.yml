@@ -44,6 +44,26 @@ jobs:
             bash "$smoke_check"
           done
 
+  benchmark_harness:
+    name: Benchmark Harness Checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.12'
+
+      - name: Test benchmark harness
+        run: python3 -m unittest discover -s benchmarks -p 'test_*.py'
+
+      - name: Test upgrade lifecycle harness
+        run: python3 -m unittest discover -s scripts -p test_upgrade_lifecycle.py
+
+      - name: Test local PostgreSQL locking
+        run: python3 -m unittest discover -s tests -p test_pg_lock.py
+
   make_install_smoke:
     name: Source Install Checks
     runs-on: ubuntu-latest
@@ -59,6 +79,9 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: Test local PostgreSQL locking
+        run: python3 -m unittest discover -s tests -p test_pg_lock.py
+
       - name: Install Rust stable
         run: |
           rustup toolchain install stable --profile minimal
@@ -71,6 +94,9 @@ jobs:
           PG_CONFIG="$(brew --prefix postgresql@17)/bin/pg_config"
           cargo pgrx init --pg17 "$PG_CONFIG"
           echo "PG_CONFIG=$PG_CONFIG" >> "$GITHUB_ENV"
+
+      - name: Validate committed Cargo lockfile
+        run: cargo metadata --locked --format-version 1 --no-default-features --features pg17 > /dev/null
 
       - name: Test source package installation
         run: |
@@ -113,6 +139,10 @@ jobs:
           test ! -e "$extension_dir/pg_durable.control"
           test -z "$(find "$extension_dir" -name 'pg_durable--*.sql' -print -quit)"
 
+      - name: Verify Cargo lockfile is unchanged
+        if: always()
+        run: git diff --exit-code HEAD -- Cargo.lock
+
   format:
     name: Format Check
     runs-on: ubuntu-latest
@@ -126,6 +156,18 @@ jobs:
 
       - name: Check formatting
         run: cargo fmt --package pg_durable -- --check
+
+  fixed_matrix:
+    name: Fixed DSL Matrix
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Test manifest runner
+        run: python3 -m unittest discover -s tests/e2e/shapes -p 'test_*.py'
+
+      - name: Validate fixed manifest
+        run: python3 tests/e2e/shapes/runner.py --check
 
   prepare:
     name: Prepare Matrix
@@ -149,18 +191,22 @@ jobs:
 
   test:
     name: Clippy & Tests (PG${{ matrix.pg_version }})
-    runs-on: ubuntu-latest
-    needs: [azure_example_smoke, make_install_smoke, format, prepare]
+    runs-on: ${{ matrix.os }}
+    needs: [azure_example_smoke, make_install_smoke, format, fixed_matrix, prepare]
     permissions:
       contents: read
     strategy:
       fail-fast: false
       matrix:
+        # pgrx 0.16.1 generates incomplete PG17 bindings on the 26.04 image.
+        os: [ubuntu-24.04]
         pg_version: ${{ fromJson(needs.prepare.outputs.pg_versions) }}
     # PG18 failures are non-blocking while compatibility is being established
     continue-on-error: ${{ matrix.pg_version == 18 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
 
       - name: Free disk space and show usage
         run: |
@@ -198,7 +244,7 @@ jobs:
           path: |
             ~/.cargo/.crates2.json
             ~/.cargo/bin/cargo-pgrx
-          key: ${{ runner.os }}-cargo-pgrx-0.16.1-v1
+          key: ${{ matrix.os }}-cargo-pgrx-0.16.1-v1
 
       - name: Cache Cargo dependency sources
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -210,13 +256,16 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-deps-
 
+      - name: Validate committed Cargo lockfile
+        run: cargo metadata --locked --format-version 1 --no-default-features --features pg${{ matrix.pg_version }} > /dev/null
+
       - name: Cache PostgreSQL build
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.pgrx/config.toml
             ~/.pgrx/${{ matrix.pg_version }}.*
-          key: ${{ runner.os }}-pgrx-pg${{ matrix.pg_version }}
+          key: ${{ matrix.os }}-pgrx-pg${{ matrix.pg_version }}
 
       # Always remove stale data directories to prevent flaky tests
       # from leftover state. The data dir is cheap to recreate (~1s).
@@ -239,32 +288,28 @@ jobs:
             echo "PostgreSQL ${{ matrix.pg_version }} already initialized, skipping download"
           fi
 
-      # Include an http feature for the broadest clippy coverage. No time for multiple feature combos.
       - name: Run clippy
-        run: cargo clippy --no-default-features --features pg${{ matrix.pg_version }},http-allow-test-domains -- -D warnings
+        run: cargo clippy --locked --no-default-features --features pg${{ matrix.pg_version }} -- -D warnings
 
       # pgspot SQL security gate (pg17 only; the install SQL is the shipped DDL).
-      # http-allow-test-domains is a test-only feature that emits no extra DDL, so
-      # the scanned surface matches the shipped build while reusing this job's build.
       - name: Generate extension install SQL
         if: matrix.pg_version == 17
         run: |
           cargo pgrx schema pg${{ matrix.pg_version }} \
             --no-default-features \
-            --features pg${{ matrix.pg_version }},http-allow-test-domains \
+            --features pg${{ matrix.pg_version }} \
             -o /tmp/pg_durable-install.sql
 
       - name: Run pgspot SQL security gate
         if: matrix.pg_version == 17
         run: scripts/pgspot-gate.sh /tmp/pg_durable-install.sql
 
-      # Include an http feature to allow http unit tests to run. No time for multiple feature combos.
       - name: Run unit tests
-        run: cargo pgrx test pg${{ matrix.pg_version }} --features http-allow-test-domains
+        run: ./scripts/test-unit.sh --pg-version ${{ matrix.pg_version }}
 
-      - name: Run E2E tests (default-build phases)
-        id: e2e_default_build_phases
-        run: ./scripts/test-e2e-local.sh --clean --default-build-phases --pg-version ${{ matrix.pg_version }}
+      - name: Run E2E tests (all startup policies)
+        id: e2e_tests
+        run: ./scripts/test-e2e-local.sh --clean --include-shapes --pg-version ${{ matrix.pg_version }}
 
       - name: Run upgrade tests
         id: upgrade_tests
@@ -280,12 +325,16 @@ jobs:
 
       - name: Upload PostgreSQL logs on E2E failure
         if: failure()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: postgresql-logs-pg${{ matrix.pg_version }}
           path: |
             ~/.pgrx/${{ matrix.pg_version }}.log
             ~/.pgrx/data-${{ matrix.pg_version }}/log/*.log
+            target/upgrade-lifecycle/**/build.log
+            target/upgrade-lifecycle/**/postgres.log
+            target/upgrade-lifecycle/**/*.json
+            target/upgrade-lifecycle/**/error.txt
           if-no-files-found: warn
 
       - name: Run pg_regress tests
@@ -294,7 +343,7 @@ jobs:
 
       - name: Upload pg_regress results on failure
         if: steps.pg_regress.outcome == 'failure'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: pg_regress-results-pg${{ matrix.pg_version }}
           path: |
@@ -305,3 +354,8 @@ jobs:
       - name: Stop PostgreSQL after pg_regress
         if: steps.pg_regress.outcome != 'skipped'
         run: ./scripts/pg-stop.sh --pg-version ${{ matrix.pg_version }}
+
+      # cargo-pgrx 0.16.1 does not expose --locked for its build/test commands.
+      - name: Verify Cargo lockfile is unchanged
+        if: always()
+        run: git diff --exit-code HEAD -- Cargo.lock

@@ -12,12 +12,22 @@ use std::collections::HashMap;
 
 use crate::types::{
     backend_duroxide_schema, connection_url_with_application_name, new_backend_provider,
-    postgres_connection_string, BACKEND_MONITORING_APPLICATION_NAME,
+    postgres_connection_string, try_backend_duroxide_schema, BACKEND_MONITORING_APPLICATION_NAME,
 };
 
 // ============================================================================
 // Monitoring Functions
 // ============================================================================
+
+fn monitoring_provider_schema(function: &str) -> Option<&'static str> {
+    match try_backend_duroxide_schema() {
+        Ok(schema) => Some(schema),
+        Err(error) => {
+            pgrx::warning!("{function}: could not resolve duroxide store: {error}");
+            None
+        }
+    }
+}
 
 /// Wire-format version of the opaque keyset cursor. Embedded as the first
 /// `|`-delimited component so the token shape can evolve (e.g. a future ordering
@@ -88,7 +98,7 @@ fn cursor_timestamp_well_formed(ts: &str) -> bool {
     Spi::connect(|client| {
         let mut ok = false;
         if let Ok(table) = client.select(
-            "SELECT $1 ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{6}[+-][0-9]{2}(:[0-9]{2})?$'",
+            "SELECT $1 OPERATOR(pg_catalog.~) '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{6}[+-][0-9]{2}(:[0-9]{2})?$'",
             None,
             &[ts.into()],
         ) {
@@ -154,6 +164,14 @@ fn fetch_instance_info_map(
     pg_conn_str: &str,
     provider_schema: &str,
 ) -> HashMap<String, (String, i64, Option<String>)> {
+    if ids.is_empty() {
+        return HashMap::new();
+    }
+    let origin = crate::origin::backend_origin().unwrap_or_else(|e| pgrx::error!("{e}"));
+    let engine_ids: Vec<String> = ids
+        .iter()
+        .map(|id| crate::origin::engine_id_for_origin(origin.as_ref(), id))
+        .collect();
     let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -164,8 +182,6 @@ fn fetch_instance_info_map(
 
     rt.block_on(async {
         use sqlx::postgres::PgPoolOptions;
-
-        let mut info_by_id: HashMap<String, (String, i64, Option<String>)> = HashMap::new();
 
         let monitoring_conn_str =
             connection_url_with_application_name(pg_conn_str, BACKEND_MONITORING_APPLICATION_NAME);
@@ -182,19 +198,19 @@ fn fetch_instance_info_map(
             // looking like "no instances".
             Err(e) => {
                 pgrx::warning!("df.list_instances: could not connect to duroxide store: {e}");
-                return info_by_id;
+                return HashMap::new();
             }
         };
 
         let batch_sql = format!(
             "SELECT gi.instance_id, gi.orchestration_name, gi.current_execution_id, gi.output \
-             FROM unnest($1::text[]) AS t(id) \
+             FROM pg_catalog.unnest($1::pg_catalog.text[]) AS t(id) \
              CROSS JOIN LATERAL {schema}.get_instance_info(t.id) AS gi",
             schema = provider_schema
         );
 
         let rows = match sqlx::query_as::<_, (String, String, i64, Option<String>)>(&batch_sql)
-            .bind(ids)
+            .bind(&engine_ids)
             .fetch_all(&pool)
             .await
         {
@@ -209,12 +225,72 @@ fn fetch_instance_info_map(
             }
         };
 
-        for (id, function_name, execution_count, output) in rows {
-            info_by_id.insert(id, (function_name, execution_count, output));
-        }
-
-        info_by_id
+        pool.close().await;
+        local_instance_info_map(ids, &engine_ids, rows)
     })
+}
+
+fn local_instance_info_map(
+    local_ids: &[String],
+    engine_ids: &[String],
+    rows: Vec<(String, String, i64, Option<String>)>,
+) -> HashMap<String, (String, i64, Option<String>)> {
+    let local_by_engine: HashMap<_, _> = engine_ids.iter().zip(local_ids).collect();
+    rows.into_iter()
+        .filter_map(|(engine_id, function_name, execution_count, output)| {
+            let local_id = local_by_engine.get(&engine_id)?;
+            Some((
+                (*local_id).clone(),
+                (function_name, execution_count, output),
+            ))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod instance_info_map_tests {
+    use super::local_instance_info_map;
+
+    #[test]
+    fn maps_namespaced_rows_to_local_keys_without_relying_on_row_order() {
+        let local_ids = vec!["deadbeef".into(), "cafebabe".into(), "12345678".into()];
+        let engine_ids = vec![
+            "origin-a/deadbeef".into(),
+            "origin-a/cafebabe".into(),
+            "origin-a/12345678".into(),
+        ];
+        let rows = vec![
+            ("origin-a/cafebabe".into(), "second".into(), 2, None),
+            ("origin-b/deadbeef".into(), "foreign".into(), 9, None),
+            (
+                "origin-a/deadbeef".into(),
+                "first".into(),
+                1,
+                Some("result".into()),
+            ),
+        ];
+
+        let mapped = local_instance_info_map(&local_ids, &engine_ids, rows);
+
+        assert_eq!(mapped.len(), 2);
+        assert_eq!(
+            mapped["deadbeef"],
+            ("first".into(), 1, Some("result".into()))
+        );
+        assert_eq!(mapped["cafebabe"], ("second".into(), 2, None));
+        assert!(!mapped.contains_key("12345678"));
+    }
+
+    #[test]
+    fn preserves_legacy_control_ids() {
+        let ids = vec!["deadbeef".into()];
+        let rows = vec![("deadbeef".into(), "legacy".into(), 3, None)];
+
+        let mapped = local_instance_info_map(&ids, &ids, rows);
+
+        assert_eq!(mapped.len(), 1);
+        assert_eq!(mapped["deadbeef"], ("legacy".into(), 3, None));
+    }
 }
 
 /// List durable function instances, newest-first, optionally filtered by status.
@@ -244,9 +320,6 @@ pub fn list_instances(
 > {
     enforce_list_instances_limit(limit_count);
 
-    let pg_conn_str = postgres_connection_string();
-    let provider_schema = backend_duroxide_schema();
-
     // Query df.instances via SPI first — RLS filters to calling user's rows only.
     // We also fetch status here so that all three monitoring APIs (df.status(),
     // df.list_instances(), df.instance_info()) share the same authoritative source
@@ -257,7 +330,7 @@ pub fn list_instances(
 
         let (sql, args): (&str, Vec<DatumWithOid>) = if let Some(status) = status_filter {
             (
-                "SELECT id, label, status FROM df.instances WHERE status = $1 ORDER BY created_at DESC LIMIT $2",
+                "SELECT id, label, status FROM df.instances WHERE status OPERATOR(pg_catalog.=) $1 ORDER BY created_at DESC LIMIT $2",
                 vec![status.into(), (limit_count as i64).into()],
             )
         } else {
@@ -284,6 +357,10 @@ pub fn list_instances(
     }
 
     let ids: Vec<String> = user_instances.iter().map(|(id, _, _)| id.clone()).collect();
+    let pg_conn_str = postgres_connection_string();
+    let Some(provider_schema) = monitoring_provider_schema("df.list_instances") else {
+        return TableIterator::new(vec![]);
+    };
     let mut info_by_id = fetch_instance_info_map(&ids, &pg_conn_str, provider_schema);
 
     // Reassemble in df.instances order (created_at DESC). Instances with no
@@ -374,9 +451,6 @@ pub fn list_instances_paged(
         None => None,
     };
 
-    let pg_conn_str = postgres_connection_string();
-    let provider_schema = backend_duroxide_schema();
-
     // Query df.instances via SPI first — RLS filters to calling user's rows only.
     // We fetch status, created_at and completed_at here so that all three
     // monitoring APIs (df.status(), df.list_instances(), df.instance_info()) share
@@ -418,11 +492,11 @@ pub fn list_instances_paged(
 
         if let Some(status) = status_filter {
             args.push(status.into());
-            conds.push(format!("status = ${}", args.len()));
+            conds.push(format!("status OPERATOR(pg_catalog.=) ${}", args.len()));
         }
         if let Some(label) = label_filter {
             args.push(label.into());
-            conds.push(format!("label = ${}", args.len()));
+            conds.push(format!("label OPERATOR(pg_catalog.=) ${}", args.len()));
         }
         if let Some((cur_ts, cur_id)) = cursor.as_ref() {
             args.push(cur_ts.as_str().into());
@@ -435,9 +509,10 @@ pub fn list_instances_paged(
             // to the result set) but gives the btree a tight upper bound on the
             // leading index column instead of an unSARGable OR.
             conds.push(format!(
-                "(created_at <= ${ts_idx}::timestamptz \
-                 AND (created_at < ${ts_idx}::timestamptz \
-                 OR (created_at = ${ts_idx}::timestamptz AND id > ${id_idx})))"
+                "(created_at OPERATOR(pg_catalog.<=) ${ts_idx}::pg_catalog.timestamptz \
+                 AND (created_at OPERATOR(pg_catalog.<) ${ts_idx}::pg_catalog.timestamptz \
+                 OR (created_at OPERATOR(pg_catalog.=) ${ts_idx}::pg_catalog.timestamptz \
+                     AND id OPERATOR(pg_catalog.>) ${id_idx})))"
             ));
         }
 
@@ -452,7 +527,7 @@ pub fn list_instances_paged(
         };
         let sql = format!(
             "SELECT id, label, status, created_at, completed_at, \
-             to_char(created_at, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') \
+             pg_catalog.to_char(created_at, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') \
              FROM df.instances{where_clause} \
              ORDER BY created_at DESC, id ASC LIMIT ${limit_idx}"
         );
@@ -507,6 +582,10 @@ pub fn list_instances_paged(
     // fetch_instance_info_map). The id set is the already RLS-filtered ids above,
     // and status is taken from df.instances so all monitoring APIs agree on it.
     let ids: Vec<String> = user_instances.iter().map(|(id, ..)| id.clone()).collect();
+    let pg_conn_str = postgres_connection_string();
+    let Some(provider_schema) = monitoring_provider_schema("df.list_instances") else {
+        return TableIterator::new(vec![]);
+    };
     let mut info_by_id = fetch_instance_info_map(&ids, &pg_conn_str, provider_schema);
 
     // Reassemble in df.instances order (created_at DESC, id ASC). Instances with
@@ -569,8 +648,6 @@ pub fn instance_info(
         name!(output, Option<String>),
     ),
 > {
-    let pg_conn_str = postgres_connection_string();
-    let provider_schema = backend_duroxide_schema();
     let instance_id_str = instance_id.to_string();
 
     // Ownership check: SPI goes through RLS, returning NULL for non-owned instances.
@@ -579,7 +656,7 @@ pub fn instance_info(
     let row: Option<(Option<String>, String)> = Spi::connect(|client| {
         client
             .select(
-                "SELECT label, status FROM df.instances WHERE id = $1",
+                "SELECT label, status FROM df.instances WHERE id OPERATOR(pg_catalog.=) $1",
                 Some(1),
                 &[instance_id.into()],
             )
@@ -599,6 +676,12 @@ pub fn instance_info(
         None => return TableIterator::new(vec![]),
     };
 
+    let engine_id =
+        crate::origin::backend_engine_id(instance_id).unwrap_or_else(|e| pgrx::error!("{e}"));
+    let pg_conn_str = postgres_connection_string();
+    let Some(provider_schema) = monitoring_provider_schema("df.instance_info") else {
+        return TableIterator::new(vec![]);
+    };
     let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -615,9 +698,9 @@ pub fn instance_info(
 
         let client = Client::new(store);
 
-        match client.get_instance_info(&instance_id_str).await {
+        match client.get_instance_info(&engine_id).await {
             Ok(info) => vec![(
-                info.instance_id,
+                instance_id_str,
                 label,
                 info.orchestration_name,
                 info.orchestration_version,
@@ -665,15 +748,11 @@ pub fn instance_executions(
     // (PR5 / #146); give it its own bound if per-instance history ever needs one.
     let limit_count = limit_count.min(10000);
 
-    let pg_conn_str = postgres_connection_string();
-    let provider_schema = backend_duroxide_schema();
-    let instance_id_owned = instance_id.to_string();
-
     // Ownership check: SPI goes through RLS, so non-owned instances are invisible.
     // A non-existent or non-owned instance legitimately has no history to show,
     // so an empty rowset (not an error) is the correct response here.
     let exists: bool = Spi::get_one_with_args(
-        "SELECT EXISTS(SELECT 1 FROM df.instances WHERE id = $1)",
+        "SELECT EXISTS(SELECT 1 FROM df.instances WHERE id OPERATOR(pg_catalog.=) $1)",
         &[instance_id.into()],
     )
     .ok()
@@ -684,6 +763,10 @@ pub fn instance_executions(
         return TableIterator::new(vec![]);
     }
 
+    let engine_id =
+        crate::origin::backend_engine_id(instance_id).unwrap_or_else(|e| pgrx::error!("{e}"));
+    let pg_conn_str = postgres_connection_string();
+    let provider_schema = backend_duroxide_schema();
     let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -699,7 +782,7 @@ pub fn instance_executions(
             let client = Client::new(store);
 
             let execution_ids = client
-                .list_executions(&instance_id_owned)
+                .list_executions(&engine_id)
                 .await
                 .map_err(|e| format!("failed to list executions: {e:?}"))?;
 
@@ -710,7 +793,7 @@ pub fn instance_executions(
             let mut rows = Vec::new();
             for exec_id in limited {
                 let info = client
-                    .get_execution_info(&instance_id_owned, exec_id)
+                    .get_execution_info(&engine_id, exec_id)
                     .await
                     .map_err(|e| format!("failed to fetch info for execution {exec_id}: {e:?}"))?;
 
@@ -741,7 +824,8 @@ pub fn instance_executions(
 /// Access is controlled by PostgreSQL function privileges. Roles with ordinary
 /// df usage can call `df.list_instances()` to see counts scoped to their own
 /// workflows; `df.metrics()` should be granted only to roles that may see
-/// system-wide aggregate counts.
+/// system-wide aggregate counts. A database-local grant in any satellite exposes
+/// counts across every installation sharing the control database, not local counts.
 #[pg_extern(schema = "df")]
 pub fn metrics() -> TableIterator<
     'static,
@@ -755,7 +839,9 @@ pub fn metrics() -> TableIterator<
     ),
 > {
     let pg_conn_str = postgres_connection_string();
-    let provider_schema = backend_duroxide_schema();
+    let Some(provider_schema) = monitoring_provider_schema("df.metrics") else {
+        return TableIterator::new(vec![]);
+    };
 
     let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -828,8 +914,8 @@ fn load_instance_nodes(instance_id: &str) -> (Option<String>, Vec<NodeRow>) {
         let status_details_expr = crate::node_status::status_details_select_expr(client);
         let node_sql = format!(
             "SELECT id, node_type, query, result_name, left_node, right_node,
-                    status, result::text, {status_details_expr}, updated_at
-             FROM df.nodes WHERE instance_id = $1"
+                    status, result::pg_catalog.text, {status_details_expr}, updated_at
+             FROM df.nodes WHERE instance_id OPERATOR(pg_catalog.=) $1"
         );
         let mut nodes = Vec::new();
         if let Ok(table) = client.select(&node_sql, None, &[instance_id.into()]) {
@@ -853,7 +939,7 @@ fn load_instance_nodes(instance_id: &str) -> (Option<String>, Vec<NodeRow>) {
 
         let mut root: Option<String> = None;
         if let Ok(table) = client.select(
-            "SELECT root_node FROM df.instances WHERE id = $1",
+            "SELECT root_node FROM df.instances WHERE id OPERATOR(pg_catalog.=) $1",
             None,
             &[instance_id.into()],
         ) {
@@ -979,8 +1065,8 @@ pub fn instance_nodes(
     let instance_id = instance_id_param.to_string();
     let rows: Vec<CompatRow> = Spi::connect(|client| {
         let sql = "SELECT id, node_type, query, result_name, left_node, right_node,
-                          status, result::text, updated_at
-                   FROM df.nodes WHERE instance_id = $1";
+                          status, result::pg_catalog.text, updated_at
+                   FROM df.nodes WHERE instance_id OPERATOR(pg_catalog.=) $1";
         let mut rows = Vec::new();
         if let Ok(table) = client.select(sql, None, &[instance_id.as_str().into()]) {
             for row in table {

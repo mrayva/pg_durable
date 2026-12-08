@@ -75,7 +75,8 @@ pub fn explain(input: &str) -> String {
 fn explain_instance(instance_id: &str) -> String {
     // Get instance info from PostgreSQL
     let instance_info: Option<(String, Option<String>, String)> = Spi::connect(|client| {
-        let sql = "SELECT root_node, label, status FROM df.instances WHERE id = $1";
+        let sql =
+            "SELECT root_node, label, status FROM df.instances WHERE id OPERATOR(pg_catalog.=) $1";
         if let Ok(table) = client.select(sql, None, &[instance_id.into()]) {
             for row in table {
                 let root_node: Option<String> = row.get(1).ok().flatten();
@@ -157,11 +158,18 @@ fn explain_instance(instance_id: &str) -> String {
 
 /// Get instance info from Duroxide store
 fn get_duroxide_instance_info(instance_id: &str) -> (String, Option<String>) {
-    use crate::types::{backend_duroxide_schema, new_backend_provider, postgres_connection_string};
+    use crate::types::{
+        new_backend_provider, postgres_connection_string, try_backend_duroxide_schema,
+    };
     use duroxide::Client;
 
+    let engine_id =
+        crate::origin::backend_engine_id(instance_id).unwrap_or_else(|e| pgrx::error!("{e}"));
     let pg_conn_str = postgres_connection_string();
-    let schema = backend_duroxide_schema();
+    let schema = match try_backend_duroxide_schema() {
+        Ok(schema) => schema,
+        Err(_) => return (String::new(), None),
+    };
 
     let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -179,7 +187,7 @@ fn get_duroxide_instance_info(instance_id: &str) -> (String, Option<String>) {
 
         let client = Client::new(store);
 
-        match client.get_instance_info(instance_id).await {
+        match client.get_instance_info(&engine_id).await {
             Ok(info) => (info.status, info.output),
             Err(_) => (String::new(), None),
         }
@@ -311,7 +319,7 @@ fn load_nodes_from_table(table: &str, instance_id: Option<&str>) -> HashMap<Stri
         let (sql, args): (String, Vec<pgrx::datum::DatumWithOid>) = if let Some(id) = instance_id {
             (
                 format!(
-                    "SELECT id, node_type, query, result_name, left_node, right_node, status, result::text, {status_details_expr} FROM {} WHERE instance_id = $1",
+                    "SELECT id, node_type, query, result_name, left_node, right_node, status, result::pg_catalog.text, {status_details_expr} FROM {} WHERE instance_id OPERATOR(pg_catalog.=) $1",
                     table
                 ),
                 vec![id.into()],
@@ -319,7 +327,7 @@ fn load_nodes_from_table(table: &str, instance_id: Option<&str>) -> HashMap<Stri
         } else {
             (
                 format!(
-                    "SELECT id, node_type, query, result_name, left_node, right_node, status, result::text, {status_details_expr} FROM {table}"
+                    "SELECT id, node_type, query, result_name, left_node, right_node, status, result::pg_catalog.text, {status_details_expr} FROM {table}"
                 ),
                 vec![],
             )
@@ -674,6 +682,9 @@ fn format_node_display(node: &ExplainNode) -> String {
                 .map(|cfg| {
                     let method = cfg["method"].as_str().unwrap_or("POST");
                     let url = cfg["url"].as_str().unwrap_or("?");
+                    if let Some(server) = cfg["endpoint"].as_str() {
+                        return (method.to_string(), format!("endpoint {server:?} {url}"));
+                    }
                     // Truncate long URLs
                     let display_url = if url.len() > 40 {
                         format!("{}...", &url[..37])

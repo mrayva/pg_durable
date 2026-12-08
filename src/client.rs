@@ -10,64 +10,86 @@
 //! recover from connection failures by re-creating the pool on next call.
 
 use std::cell::RefCell;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
-use duroxide::Client;
+use duroxide::{providers::WorkItem, Client};
+use pgrx::pg_sys::panic::ErrorReport;
 use pgrx::prelude::*;
+use sqlx::Connection;
 use tokio::runtime::Runtime;
 
 use crate::types::{
-    backend_duroxide_schema, connect_as_user_for_new_transaction, new_backend_provider,
-    postgres_connection_string,
+    backend_control_connection_options, connect_as_user_for_new_transaction, new_backend_provider,
+    postgres_connection_string, read_backend_control_state, BackendControlState,
 };
 
 /// Cached tokio runtime for client operations.
 static CLIENT_RUNTIME: OnceLock<Runtime> = OnceLock::new();
+
+struct BackendClient {
+    connection_string: String,
+    control: BackendControlState,
+    provider: Arc<duroxide_pg::PostgresProvider>,
+    client: Client,
+}
 
 // Per-backend cached Duroxide client. Uses thread_local + RefCell because
 // PostgreSQL backends are single-threaded forked processes. This allows
 // the client to be reset on connection failures (unlike OnceLock which
 // is permanent).
 thread_local! {
-    static DUROXIDE_CLIENT: RefCell<Option<Client>> = const { RefCell::new(None) };
+    static DUROXIDE_CLIENT: RefCell<Option<BackendClient>> = const { RefCell::new(None) };
+    static CONTROL_CONNECTION: RefCell<Option<(String, sqlx::PgConnection)>> = const { RefCell::new(None) };
 }
 
-/// Check whether the background worker has finished initializing the duroxide
-/// schema for the current binary's expected schema version.
-///
-/// Returns `false` if `<provider_schema>._worker_ready` does not exist, has no
-/// row, or has a `schema_version` below `WORKER_SCHEMA_VERSION`. This is a fast
-/// SPI read called once per session on the first call to any `df.*` function
-/// that needs the duroxide client.
-fn is_worker_ready() -> bool {
-    let schema = backend_duroxide_schema();
+const CONTROL_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 
-    // First check if the readiness table exists via the catalogue.  Querying
-    // the non-existent table directly would raise a PostgreSQL ERROR that
-    // aborts the current (sub)transaction — even if caught in Rust.
-    let table_exists = Spi::get_one_with_args::<bool>(
-        "SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_tables \
-         WHERE schemaname = $1 AND tablename = '_worker_ready')",
-        &[schema.into()],
-    )
-    .ok()
-    .flatten()
-    .unwrap_or(false);
+pub(crate) fn backend_control_state(database_url: &str) -> Result<BackendControlState, String> {
+    if let Some(state) = crate::types::backend_local_control_state()? {
+        return Ok(state);
+    }
+    CONTROL_CONNECTION.with(|cell| {
+        get_client_runtime().block_on(refresh_backend_control_state(
+            database_url,
+            &mut cell.borrow_mut(),
+        ))
+    })
+}
 
-    if !table_exists {
-        return false;
+async fn refresh_backend_control_state(
+    database_url: &str,
+    cached: &mut Option<(String, sqlx::PgConnection)>,
+) -> Result<BackendControlState, String> {
+    if cached.as_ref().is_some_and(|(url, _)| url != database_url) {
+        *cached = None;
     }
 
-    Spi::get_one_with_args::<bool>(
-        &format!(
-            "SELECT EXISTS(SELECT 1 FROM {}._worker_ready WHERE schema_version >= $1)",
-            schema
-        ),
-        &[crate::WORKER_SCHEMA_VERSION.into()],
-    )
-    .ok()
-    .flatten()
-    .unwrap_or(false)
+    let result = tokio::time::timeout(CONTROL_LOOKUP_TIMEOUT, async {
+        if cached.is_none() {
+            let options = backend_control_connection_options(database_url)?;
+            let connection = sqlx::PgConnection::connect_with(&options)
+                .await
+                .map_err(|error| format!("pg_durable control installation unavailable: {error}"))?;
+            *cached = Some((database_url.to_string(), connection));
+        }
+        let (_, connection) = cached
+            .as_mut()
+            .ok_or_else(|| "Control connection unexpectedly missing".to_string())?;
+        read_backend_control_state(connection).await
+    })
+    .await
+    .unwrap_or_else(|_| {
+        Err(format!(
+            "pg_durable control installation unavailable: control lookup timed out after {}ms",
+            CONTROL_LOOKUP_TIMEOUT.as_millis()
+        ))
+    });
+
+    if result.is_err() {
+        *cached = None;
+    }
+    result
 }
 
 /// Get or create the cached tokio runtime.
@@ -84,29 +106,40 @@ fn get_client_runtime() -> &'static Runtime {
 /// If the client doesn't exist yet, creates it. If `f` returns an error
 /// that looks like a connection failure, resets the client so the next
 /// call will re-initialize.
-fn with_duroxide_client<T, F>(f: F) -> Result<T, String>
+fn with_backend_client<T, F>(f: F) -> Result<T, String>
 where
-    F: FnOnce(&Client, &Runtime) -> Result<T, String>,
+    F: FnOnce(&BackendClient, &Runtime) -> Result<T, String>,
 {
-    let rt = get_client_runtime();
+    let pg_conn_str = postgres_connection_string();
+    let control = match backend_control_state(&pg_conn_str) {
+        Ok(control) if control.ready => control,
+        result => {
+            DUROXIDE_CLIENT.with(|cell| *cell.borrow_mut() = None);
+            return Err(result.err().unwrap_or_else(|| {
+                "pg_durable control background worker not yet initialized - try again in a moment"
+                    .to_string()
+            }));
+        }
+    };
+    DUROXIDE_CLIENT.with(|cell| {
+        let mut cached = cell.borrow_mut();
+        if cached.as_ref().is_some_and(|cached| {
+            cached.connection_string != pg_conn_str || cached.control != control
+        }) {
+            *cached = None;
+        }
+    });
 
+    let rt = get_client_runtime();
     // Try to use existing client
     let has_client = DUROXIDE_CLIENT.with(|cell| cell.borrow().is_some());
 
     if !has_client {
         // Need to create a new client
-        if !is_worker_ready() {
-            return Err(
-                "pg_durable background worker not yet initialized — try again in a moment"
-                    .to_string(),
-            );
-        }
-
-        let pg_conn_str = postgres_connection_string();
-        let schema = backend_duroxide_schema();
-        let client = rt.block_on(async {
+        let schema = control.schema;
+        let provider = rt.block_on(async {
             // Limit backend provider to 1 connection — backends need minimal
-            // duroxide access (start/cancel/signal only).
+            // duroxide access (start/cancel/signal and quota checks).
             //
             // SAFETY: Each PostgreSQL backend is a separate process (fork model).
             // This code runs in a single-threaded tokio runtime with no worker
@@ -115,12 +148,16 @@ where
                 std::env::set_var("DUROXIDE_PG_POOL_MAX", "1");
             }
 
-            let store = new_backend_provider(&pg_conn_str, schema).await?;
-            Ok::<Client, String>(Client::new(store))
+            new_backend_provider(&pg_conn_str, schema).await
         })?;
 
         DUROXIDE_CLIENT.with(|cell| {
-            *cell.borrow_mut() = Some(client);
+            *cell.borrow_mut() = Some(BackendClient {
+                connection_string: pg_conn_str,
+                control,
+                client: Client::new(provider.clone()),
+                provider,
+            });
         });
     }
 
@@ -143,6 +180,96 @@ where
     }
 
     result
+}
+
+pub(crate) fn submission_counts(
+    ids: &[String],
+    submitted_by: pg_sys::Oid,
+    include_active: bool,
+) -> Result<(i64, i64), String> {
+    let origin = crate::origin::backend_origin()?;
+    let origin_key = crate::origin::engine_id_for_origin(origin.as_ref(), "");
+    let engine_ids: Vec<String> = ids
+        .iter()
+        .map(|id| crate::origin::engine_id_for_origin(origin.as_ref(), id))
+        .collect();
+
+    with_backend_client(|backend, rt| {
+        rt.block_on(async {
+            let mut tx = backend
+                .provider
+                .pool()
+                .begin()
+                .await
+                .map_err(|e| format!("Failed to begin df.start() quota lookup: {e}"))?;
+            let result = async {
+                crate::origin::configure_metadata_transaction(&mut tx)
+                    .await
+                    .map_err(|e| format!("Failed to configure df.start() quota lookup: {e}"))?;
+
+                // Legacy df rows still consume retained capacity; deduplicate
+                // starts present in both local metadata and protected accounting.
+                let owned = format!(
+                    "WITH requested AS (
+                         SELECT pg_catalog.unnest($1::pg_catalog.text[]) AS id
+                         UNION
+                         SELECT instance_id FROM {schema}._submissions
+                         WHERE origin OPERATOR(pg_catalog.=) $2
+                           AND submitted_by OPERATOR(pg_catalog.=) $3::pg_catalog.int8::pg_catalog.oid
+                     )",
+                    schema = backend.control.schema,
+                );
+                // Queued starts may not have an engine instance yet. Once both
+                // are gone, lingering metadata or accounting is retained-only.
+                let query = if include_active {
+                    format!(
+                        "{owned}
+                     SELECT pg_catalog.count(*),
+                            pg_catalog.count(*) FILTER (
+                                WHERE e.status OPERATOR(pg_catalog.<>) ALL (
+                                    ARRAY['Completed', 'Failed']::pg_catalog.text[])
+                                   OR (e.status IS NULL AND (
+                                       i.instance_id IS NOT NULL OR EXISTS (
+                                           SELECT 1 FROM {schema}.orchestrator_queue AS queued
+                                           WHERE queued.instance_id OPERATOR(pg_catalog.=) requested.id))))
+                     FROM requested
+                     LEFT JOIN {schema}.instances AS i
+                       ON i.instance_id OPERATOR(pg_catalog.=) requested.id
+                     LEFT JOIN {schema}.executions AS e
+                       ON e.instance_id OPERATOR(pg_catalog.=) i.instance_id
+                      AND e.execution_id OPERATOR(pg_catalog.=) i.current_execution_id",
+                        schema = backend.control.schema,
+                    )
+                } else {
+                    format!("{owned} SELECT pg_catalog.count(*), 0::pg_catalog.int8 FROM requested")
+                };
+                sqlx::query_as(&query)
+                .bind(&engine_ids)
+                .bind(&origin_key)
+                .bind(i64::from(submitted_by.to_u32()))
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|e| format!("Failed to read df.start() active instances: {e}"))
+            }
+            .await;
+            match result {
+                Ok(counts) => {
+                    tx.commit()
+                        .await
+                        .map_err(|e| format!("Failed to finish df.start() quota lookup: {e}"))?;
+                    Ok(counts)
+                }
+                Err(error) => {
+                    // This backend's runtime stops polling when block_on returns.
+                    // Finish rollback now instead of leaving it to async Drop.
+                    tx.rollback()
+                        .await
+                        .map_err(|e| format!("{error}; quota lookup rollback failed: {e}"))?;
+                    Err(error)
+                }
+            }
+        })
+    })
 }
 
 /// Heuristic to detect connection-level errors that warrant client reset.
@@ -197,30 +324,132 @@ async fn list_running_descendants(client: &Client, root_instance_id: &str) -> Ve
     descendants
 }
 
-/// Start a durable function via the shared PostgreSQL store.
-pub fn start_durable_function(
-    function_name: &str,
-    instance_id: &str,
-    input: &str,
-) -> Result<(), String> {
-    log!(
-        "pg_durable: start_durable_function for instance {}",
-        instance_id
-    );
+pub(crate) struct PendingSubmission {
+    transaction: Option<sqlx::Transaction<'static, sqlx::Postgres>>,
+    schema: &'static str,
+    instance_id: String,
+}
 
-    let fn_name = function_name.to_string();
-    let inst_id = instance_id.to_string();
-    let inp = input.to_string();
+impl PendingSubmission {
+    pub(crate) fn rollback(mut self) -> Result<(), String> {
+        let tx = self.transaction.take().expect("submission transaction");
+        get_client_runtime()
+            .block_on(tx.rollback())
+            .map_err(|error| format!("Failed to release submission reservation: {error}"))
+    }
 
-    with_duroxide_client(|client, rt| {
-        rt.block_on(async {
-            client
-                .start_orchestration(&inst_id, &fn_name, &inp)
-                .await
-                .map_err(|e| format!("Failed to start durable function: {e:?}"))?;
-            Ok(())
+    pub(crate) fn enqueue(mut self, function_name: &str, input: &str) -> Result<(), String> {
+        let work_item = serde_json::to_string(&WorkItem::StartOrchestration {
+            instance: self.instance_id.clone(),
+            orchestration: function_name.to_string(),
+            input: input.to_string(),
+            version: None,
+            parent_instance: None,
+            parent_id: None,
+            parent_execution_id: None,
+            execution_id: duroxide::INITIAL_EXECUTION_ID,
         })
+        .map_err(|e| format!("Failed to serialize durable start: {e}"))?;
+        let mut tx = self.transaction.take().expect("submission transaction");
+        get_client_runtime().block_on(async {
+            // This is the same WorkItem and provider function used by
+            // Client::start_orchestration, but shares the reservation transaction.
+            let result = sqlx::query(&format!(
+                "SELECT {schema}.enqueue_orchestrator_work(
+                     $1, $2, pg_catalog.clock_timestamp(), NULL, NULL, NULL)",
+                schema = self.schema,
+            ))
+            .bind(&self.instance_id)
+            .bind(&work_item)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| format!("Failed to enqueue durable submission: {e}"));
+            match result {
+                Ok(_) => tx
+                    .commit()
+                    .await
+                    .map_err(|e| format!("Failed to commit durable submission: {e}")),
+                Err(error) => {
+                    tx.rollback()
+                        .await
+                        .map_err(|e| format!("{error}; submission rollback failed: {e}"))?;
+                    Err(error)
+                }
+            }
+        })
+    }
+}
+
+impl Drop for PendingSubmission {
+    fn drop(&mut self) {
+        if let Some(tx) = self.transaction.take() {
+            // SPI errors unwind through this guard. Finish rollback while the
+            // backend runtime is polling, rather than leaving it to async Drop.
+            if let Err(error) = get_client_runtime().block_on(tx.rollback()) {
+                warning!("pg_durable: submission reservation rollback failed: {error}");
+            }
+        }
+    }
+}
+
+pub(crate) fn reserve_submission_id(
+    instance_id: &str,
+    submitted_by: pg_sys::Oid,
+) -> Result<Option<PendingSubmission>, String> {
+    let origin = crate::origin::backend_origin()?;
+    let origin_key = crate::origin::engine_id_for_origin(origin.as_ref(), "");
+    let instance_id = crate::origin::engine_id_for_origin(origin.as_ref(), instance_id);
+    with_backend_client(|backend, rt| {
+        let transaction = rt.block_on(reserve_submission_transaction(
+            backend.provider.pool(),
+            backend.control.schema,
+            &instance_id,
+            &origin_key,
+            submitted_by.to_u32(),
+        ))?;
+        Ok(transaction.map(|transaction| PendingSubmission {
+            transaction: Some(transaction),
+            schema: backend.control.schema,
+            instance_id,
+        }))
     })
+}
+
+async fn reserve_submission_transaction(
+    pool: &sqlx::PgPool,
+    schema: &str,
+    instance_id: &str,
+    origin: &str,
+    submitted_by: u32,
+) -> Result<Option<sqlx::Transaction<'static, sqlx::Postgres>>, String> {
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|e| format!("Failed to begin durable submission: {e}"))?;
+    let result = async {
+        crate::origin::configure_metadata_transaction(&mut tx)
+            .await
+            .map_err(|e| format!("Failed to configure durable submission: {e}"))?;
+        sqlx::query_scalar::<_, String>(&format!(
+            "INSERT INTO {schema}._submissions (instance_id, origin, submitted_by)
+             VALUES ($1, $2, $3::pg_catalog.int8::pg_catalog.oid)
+             ON CONFLICT (instance_id) DO NOTHING RETURNING instance_id"
+        ))
+        .bind(instance_id)
+        .bind(origin)
+        .bind(i64::from(submitted_by))
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| format!("Failed to reserve durable submission: {e}"))
+    }
+    .await;
+    if matches!(&result, Ok(Some(_))) {
+        return Ok(Some(tx));
+    }
+    tx.rollback().await.map_err(|error| {
+        format!("Submission reservation rollback failed: {error}; reservation result: {result:?}")
+    })?;
+    result.map(|_| None)
 }
 
 /// Upper bound (milliseconds) on the `transaction_mode => 'new'` `df.start()`
@@ -252,12 +481,34 @@ fn format_new_transaction_start_error(sqlstate: Option<&str>, message: &str) -> 
     }
 }
 
-fn classify_new_transaction_start_error(err: sqlx::Error) -> String {
+fn new_transaction_start_error(message: String) -> Box<ErrorReport> {
+    Box::new(ErrorReport::new(
+        PgSqlErrorCode::ERRCODE_INTERNAL_ERROR,
+        message,
+        function_name!(),
+    ))
+}
+
+fn classify_new_transaction_start_error(err: sqlx::Error) -> Box<ErrorReport> {
     let message = err.to_string();
-    let sqlstate = err
+    let database_error = err
         .as_database_error()
-        .and_then(|db_err| db_err.code().map(|code| code.to_string()));
-    format_new_transaction_start_error(sqlstate.as_deref(), &message)
+        .and_then(|e| e.try_downcast_ref::<sqlx::postgres::PgDatabaseError>());
+    let sqlstate = database_error.map(|e| e.code());
+    let code = if sqlstate == Some("53400") {
+        PgSqlErrorCode::ERRCODE_CONFIGURATION_LIMIT_EXCEEDED
+    } else {
+        PgSqlErrorCode::ERRCODE_INTERNAL_ERROR
+    };
+    let mut report = ErrorReport::new(
+        code,
+        format_new_transaction_start_error(sqlstate, &message),
+        function_name!(),
+    );
+    if let Some(hint) = database_error.and_then(|e| e.hint()) {
+        report = report.set_hint(hint);
+    }
+    Box::new(report)
 }
 
 /// Run `df.start()` on an already-established separate session.
@@ -266,7 +517,7 @@ async fn start_on_new_session(
     fut: &str,
     label: &Option<String>,
     database: &Option<String>,
-) -> Result<String, String> {
+) -> Result<String, Box<ErrorReport>> {
     use sqlx::Row;
 
     // `connect_as_user` marks its connections as workflow-execution sessions
@@ -277,7 +528,11 @@ async fn start_on_new_session(
     sqlx::query("SET df.in_workflow = 'false'")
         .execute(&mut *conn)
         .await
-        .map_err(|e| format!("failed to clear df.in_workflow on new-transaction session: {e}"))?;
+        .map_err(|e| {
+            new_transaction_start_error(format!(
+                "failed to clear df.in_workflow on new-transaction session: {e}"
+            ))
+        })?;
 
     // Bound both the lock wait and the statement itself. See
     // NEW_TRANSACTION_START_STATEMENT_TIMEOUT_MS for why this is not optional. Two
@@ -287,10 +542,11 @@ async fn start_on_new_session(
         format!("SET lock_timeout = {NEW_TRANSACTION_START_STATEMENT_TIMEOUT_MS}"),
         format!("SET statement_timeout = {NEW_TRANSACTION_START_STATEMENT_TIMEOUT_MS}"),
     ] {
-        sqlx::query(&stmt)
-            .execute(&mut *conn)
-            .await
-            .map_err(|e| format!("failed to set timeouts on new-transaction session: {e}"))?;
+        sqlx::query(&stmt).execute(&mut *conn).await.map_err(|e| {
+            new_transaction_start_error(format!(
+                "failed to set timeouts on new-transaction session: {e}"
+            ))
+        })?;
     }
 
     // Three positional arguments on purpose: this must also resolve on schemas
@@ -306,8 +562,11 @@ async fn start_on_new_session(
         .await
         .map_err(classify_new_transaction_start_error)?;
 
-    row.try_get("id")
-        .map_err(|e| format!("df.start() on new transaction returned no instance id: {e}"))
+    row.try_get("id").map_err(|e| {
+        new_transaction_start_error(format!(
+            "df.start() on new transaction returned no instance id: {e}"
+        ))
+    })
 }
 
 /// Start a durable function **in its own transaction**.
@@ -333,7 +592,7 @@ pub fn start_in_new_transaction(
     label: Option<&str>,
     database: Option<&str>,
     user: &str,
-) -> Result<String, String> {
+) -> Result<String, Box<ErrorReport>> {
     use sqlx::Connection;
 
     let rt = get_client_runtime();
@@ -342,14 +601,19 @@ pub fn start_in_new_transaction(
     let label = label.map(|s| s.to_string());
     let database = database.map(|s| s.to_string());
     let user = user.to_string();
+    let origin_database =
+        Spi::get_one::<String>("SELECT pg_catalog.current_database()::pg_catalog.text")
+            .map_err(|e| {
+                new_transaction_start_error(format!("Failed to resolve caller database: {e}"))
+            })?
+            .ok_or_else(|| {
+                new_transaction_start_error("Failed to resolve caller database".into())
+            })?;
 
     rt.block_on(async {
-        // The extension lives in exactly one database (see docs/multi-database.md),
-        // so `database=None` resolves to that control database — the same one
-        // holding the `df` tables this backend writes through SPI. The `database`
-        // argument is forwarded to the inner `df.start()`, which records it as an
-        // instance property for the worker to execute against.
-        let mut conn = connect_as_user_for_new_transaction(&user).await?;
+        let mut conn = connect_as_user_for_new_transaction(&user, &origin_database)
+            .await
+            .map_err(new_transaction_start_error)?;
 
         let result = start_on_new_session(&mut conn, &fut, &label, &database).await;
 
@@ -373,12 +637,13 @@ pub fn start_in_new_transaction(
 
 /// Cancel a durable function.
 pub fn cancel_durable_function(instance_id: &str, reason: &str) -> Result<(), String> {
-    let inst_id = instance_id.to_string();
+    let inst_id = crate::origin::backend_engine_id(instance_id)?;
     let rsn = reason.to_string();
 
-    with_duroxide_client(|client, rt| {
+    with_backend_client(|backend, rt| {
         rt.block_on(async {
-            client
+            backend
+                .client
                 .cancel_instance(&inst_id, &rsn)
                 .await
                 .map_err(|e| format!("Failed to cancel durable function: {e:?}"))?;
@@ -389,12 +654,13 @@ pub fn cancel_durable_function(instance_id: &str, reason: &str) -> Result<(), St
 
 /// Raise an external event (signal) to a running orchestration.
 pub fn raise_external_event(instance_id: &str, event_name: &str, data: &str) -> Result<(), String> {
-    let inst_id = instance_id.to_string();
+    let inst_id = crate::origin::backend_engine_id(instance_id)?;
     let evt_name = event_name.to_string();
     let evt_data = data.to_string();
 
-    with_duroxide_client(|client, rt| {
+    with_backend_client(|backend, rt| {
         rt.block_on(async {
+            let client = &backend.client;
             client
                 .raise_event(&inst_id, &evt_name, &evt_data)
                 .await
@@ -419,9 +685,247 @@ pub fn raise_external_event(instance_id: &str, event_name: &str, data: &str) -> 
     })
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "pg_test"))]
+#[pg_schema]
 mod tests {
-    use super::{format_new_transaction_start_error, is_connection_error};
+    use super::*;
+    use crate::types::worker_provider_config;
+
+    #[pg_test]
+    fn rolled_back_submission_id_is_retried() {
+        const SCHEMA: &str = "quota_reservation_test";
+        const ROLLED_BACK: &str = "c4270001";
+        const LOCAL_COLLISION: &str = "c4270002";
+        const AVAILABLE: &str = "c4270003";
+        let admin = Spi::get_one::<String>("SELECT current_user::text")
+            .unwrap()
+            .unwrap();
+        let database = Spi::get_one::<String>("SELECT current_database()::text")
+            .unwrap()
+            .unwrap();
+        let owner = unsafe { pg_sys::GetUserId().to_u32() };
+        let rt = get_client_runtime();
+        let mut url = url::Url::parse(&postgres_connection_string()).unwrap();
+        url.set_username(&admin).unwrap();
+        url.set_path(&database);
+        let provider = rt
+            .block_on(duroxide_pg::PostgresProvider::new_with_config(
+                worker_provider_config(url.as_str(), SCHEMA),
+            ))
+            .unwrap();
+        let pool = provider.pool();
+        rt.block_on(
+            sqlx::query(
+                "CREATE TABLE quota_reservation_test._submissions (
+                instance_id text PRIMARY KEY, origin text NOT NULL, submitted_by oid NOT NULL)",
+            )
+            .execute(pool),
+        )
+        .unwrap();
+        let mut caller = rt.block_on(crate::origin::metadata_test_connection(&admin, &database));
+
+        let insert = "INSERT INTO df.instances (id,root_node,submitted_by)
+                      VALUES ($1,$1,$2::bigint::oid::regrole)
+                      ON CONFLICT (id) DO NOTHING RETURNING id";
+        let mut caller_tx = rt.block_on(caller.begin()).unwrap();
+        rt.block_on(
+            sqlx::query(insert)
+                .bind(ROLLED_BACK)
+                .bind(i64::from(owner))
+                .execute(&mut *caller_tx),
+        )
+        .unwrap();
+        let transaction = rt
+            .block_on(reserve_submission_transaction(
+                pool,
+                SCHEMA,
+                ROLLED_BACK,
+                "",
+                owner,
+            ))
+            .unwrap()
+            .unwrap();
+        PendingSubmission {
+            transaction: Some(transaction),
+            schema: SCHEMA,
+            instance_id: ROLLED_BACK.into(),
+        }
+        .enqueue("quota-test", "original")
+        .unwrap();
+        rt.block_on(caller_tx.rollback()).unwrap();
+        let original: String = rt.block_on(sqlx::query_scalar(
+            "SELECT work_item FROM quota_reservation_test.orchestrator_queue WHERE instance_id = $1",
+        ).bind(ROLLED_BACK).fetch_one(pool)).unwrap();
+
+        let mut caller_tx = rt.block_on(caller.begin()).unwrap();
+        rt.block_on(
+            sqlx::query(insert)
+                .bind(LOCAL_COLLISION)
+                .bind(i64::from(owner))
+                .execute(&mut *caller_tx),
+        )
+        .unwrap();
+        let mut candidates = [ROLLED_BACK, LOCAL_COLLISION, AVAILABLE].into_iter();
+        let mut reservation = None;
+        let mut attempted = Vec::new();
+        let id = crate::dsl::pick_id_with_retry(
+            || candidates.next().expect("bounded candidates").to_string(),
+            |candidate| {
+                attempted.push(candidate.to_string());
+                let Some(transaction) = rt.block_on(reserve_submission_transaction(
+                    pool, SCHEMA, candidate, "", owner,
+                ))?
+                else {
+                    return Ok(false);
+                };
+                let pending = PendingSubmission {
+                    transaction: Some(transaction),
+                    schema: SCHEMA,
+                    instance_id: candidate.into(),
+                };
+                let claimed: Option<String> = rt
+                    .block_on(
+                        sqlx::query_scalar(insert)
+                            .bind(candidate)
+                            .bind(i64::from(owner))
+                            .fetch_optional(&mut *caller_tx),
+                    )
+                    .map_err(|error| error.to_string())?;
+                if claimed.is_some() {
+                    reservation = Some(pending);
+                    Ok(true)
+                } else {
+                    pending.rollback()?;
+                    Ok(false)
+                }
+            },
+            3,
+        )
+        .unwrap();
+        assert_eq!(id, AVAILABLE);
+        assert_eq!(attempted, [ROLLED_BACK, LOCAL_COLLISION, AVAILABLE]);
+        reservation
+            .unwrap()
+            .enqueue("quota-test", "replacement")
+            .unwrap();
+        rt.block_on(caller_tx.rollback()).unwrap();
+
+        let transaction = rt
+            .block_on(reserve_submission_transaction(
+                pool, SCHEMA, "c4270004", "", owner,
+            ))
+            .unwrap()
+            .unwrap();
+        drop(PendingSubmission {
+            transaction: Some(transaction),
+            schema: SCHEMA,
+            instance_id: "c4270004".into(),
+        });
+        rt.block_on(async {
+            let ids: Vec<String> = sqlx::query_scalar(
+                "SELECT instance_id FROM quota_reservation_test._submissions ORDER BY instance_id",
+            ).fetch_all(pool).await.unwrap();
+            assert_eq!(ids, [ROLLED_BACK, AVAILABLE]);
+            let unchanged: String = sqlx::query_scalar(
+                "SELECT work_item FROM quota_reservation_test.orchestrator_queue WHERE instance_id = $1",
+            ).bind(ROLLED_BACK).fetch_one(pool).await.unwrap();
+            assert_eq!(unchanged, original);
+            let queue_count: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM quota_reservation_test.orchestrator_queue",
+            ).fetch_one(pool).await.unwrap();
+            assert_eq!(queue_count, 2);
+            let local_count: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM df.instances WHERE id = ANY($1)",
+            ).bind(&[ROLLED_BACK, LOCAL_COLLISION, AVAILABLE]).fetch_one(&mut caller).await.unwrap();
+            assert_eq!(local_count, 0);
+            sqlx::query("DROP SCHEMA quota_reservation_test CASCADE").execute(&mut caller).await.unwrap();
+            pool.close().await;
+            caller.close().await.unwrap();
+        });
+    }
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::{
+        backend_control_connection_options, format_new_transaction_start_error,
+        is_connection_error, refresh_backend_control_state, CONTROL_LOOKUP_TIMEOUT,
+    };
+    use sqlx::Connection;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    async fn accept_control_stub(listener: &TcpListener, authenticate: bool) -> TcpStream {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let length = socket.read_u32().await.unwrap();
+        let mut startup = vec![0; length as usize - 4];
+        socket.read_exact(&mut startup).await.unwrap();
+        let startup = String::from_utf8(startup).unwrap();
+        assert!(startup.contains("-c statement_timeout=1500ms -c lock_timeout=1500ms"));
+        if authenticate {
+            socket
+                .write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I")
+                .await
+                .unwrap();
+        }
+        socket
+    }
+
+    fn assert_control_timeout_closes_socket(cached_connection: bool) {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                tokio::time::timeout(CONTROL_LOOKUP_TIMEOUT + Duration::from_secs(2), async {
+                    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let url = format!(
+                        "postgres://worker@{}/control?sslmode=disable",
+                        listener.local_addr().unwrap()
+                    );
+                    let mut cached = None;
+                    let socket = if cached_connection {
+                        let options = backend_control_connection_options(&url).unwrap();
+                        let (connection, socket) = tokio::join!(
+                            sqlx::PgConnection::connect_with(&options),
+                            accept_control_stub(&listener, true),
+                        );
+                        cached = Some((url.clone(), connection.unwrap()));
+                        Some(socket)
+                    } else {
+                        None
+                    };
+                    let (result, received) =
+                        tokio::join!(refresh_backend_control_state(&url, &mut cached), async {
+                            let mut socket = match socket {
+                                Some(socket) => socket,
+                                None => accept_control_stub(&listener, false).await,
+                            };
+                            let mut received = Vec::new();
+                            socket.read_to_end(&mut received).await.unwrap();
+                            received
+                        });
+                    assert!(result
+                        .unwrap_err()
+                        .contains("control lookup timed out after 5000ms"));
+                    assert!(cached.is_none());
+                    assert_eq!(!received.is_empty(), cached_connection);
+                })
+                .await
+                .expect("control lookup must return and close its socket within the total budget");
+            });
+    }
+
+    #[test]
+    fn control_lookup_bounds_connection_setup() {
+        assert_control_timeout_closes_socket(false);
+    }
+
+    #[test]
+    fn control_lookup_discards_stalled_cached_connection() {
+        assert_control_timeout_closes_socket(true);
+    }
 
     #[test]
     fn detects_connection_refused() {

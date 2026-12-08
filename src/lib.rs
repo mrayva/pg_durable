@@ -8,7 +8,7 @@
 
 use pgrx::guc::*;
 use pgrx::prelude::*;
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 
 // ============================================================================
 // GUC Definitions
@@ -22,10 +22,19 @@ pub static DATABASE: GucSetting<Option<CString>> =
 
 pub static HOST: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(Some(c""));
 
+pub static HTTP_SECURITY: GucSetting<ssrf::HttpSecurity> =
+    GucSetting::<ssrf::HttpSecurity>::new(ssrf::HttpSecurity::Restricted);
+
+pub static HTTP_ALLOWED_DOMAINS: GucSetting<Option<CString>> =
+    GucSetting::<Option<CString>>::new(Some(ssrf::DEFAULT_HTTP_ALLOWED_DOMAINS));
+
 pub static MAX_MANAGEMENT_CONNECTIONS: GucSetting<i32> = GucSetting::<i32>::new(6);
+pub static MAX_ORIGIN_CONNECTIONS: GucSetting<i32> = GucSetting::<i32>::new(12);
 pub static MAX_DUROXIDE_CONNECTIONS: GucSetting<i32> = GucSetting::<i32>::new(10);
 pub static MAX_USER_CONNECTIONS: GucSetting<i32> = GucSetting::<i32>::new(10);
 pub static MAX_NEW_TRANSACTION_STARTS: GucSetting<i32> = GucSetting::<i32>::new(2);
+pub static MAX_CONCURRENT_PER_USER: GucSetting<i32> = GucSetting::<i32>::new(100);
+pub static MAX_INSTANCES_PER_USER: GucSetting<i32> = GucSetting::<i32>::new(10_000);
 pub static EXECUTION_ACQUIRE_TIMEOUT: GucSetting<i32> = GucSetting::<i32>::new(30);
 pub static NEW_TRANSACTION_START_TIMEOUT: GucSetting<i32> = GucSetting::<i32>::new(5);
 /// When `false` (default), pg_durable rejects any instance whose `submitted_by`
@@ -66,12 +75,15 @@ pub static LOG_WORKFLOW_SQL: GucSetting<bool> = GucSetting::<bool>::new(true);
 pub mod activities;
 pub mod client;
 pub mod dsl;
+pub mod endpoints;
 pub mod explain;
 pub mod monitoring;
 pub mod node_status;
 pub mod orchestrations;
+pub(crate) mod origin;
 pub mod redact;
 pub mod registry;
+pub mod secrets;
 pub mod ssrf;
 pub mod types;
 pub mod worker;
@@ -83,7 +95,7 @@ pub use types::Durofut;
 /// by the background worker after successful initialization. Increment whenever
 /// a new binary introduces new duroxide-pg migration scripts or any other
 /// BGW-applied duroxide schema change.
-pub const WORKER_SCHEMA_VERSION: i32 = 1;
+pub const WORKER_SCHEMA_VERSION: i32 = 3;
 
 ::pgrx::pg_module_magic!(name, version);
 
@@ -126,12 +138,72 @@ pub extern "C-unwind" fn _PG_init() {
         GucFlags::default(),
     );
 
+    let http_security_name = c"pg_durable.http_security";
+    let configured_http_security = unsafe {
+        let value = pg_sys::GetConfigOption(http_security_name.as_ptr(), true, false);
+        if value.is_null() {
+            None
+        } else {
+            Some(CStr::from_ptr(value).to_owned())
+        }
+    };
+
+    GucRegistry::define_enum_guc(
+        http_security_name,
+        c"Security policy for outbound HTTP requests",
+        c"disabled blocks all requests; restricted enforces HTTPS, the domain allow-list, and SSRF protections; unrestricted permits private networks and plaintext HTTP. Requires a server restart to change.",
+        &HTTP_SECURITY,
+        GucContext::Postmaster,
+        GucFlags::SUPERUSER_ONLY,
+    );
+
+    if let Some(value) = configured_http_security {
+        unsafe {
+            pg_sys::set_config_option(
+                http_security_name.as_ptr(),
+                value.as_ptr(),
+                pg_sys::GucContext::PGC_POSTMASTER,
+                pg_sys::GucSource::PGC_S_FILE,
+                pg_sys::GucAction::GUC_ACTION_SET,
+                false,
+                pgrx::PgLogLevel::ERROR as i32,
+                false,
+            );
+        }
+    }
+
+    // The callback is pg_guard-protected and only validates the proposed value.
+    unsafe {
+        GucRegistry::define_string_guc_with_hooks(
+            c"pg_durable.http_allowed_domains",
+            c"Hostnames allowed for outbound HTTP requests in restricted mode",
+            c"Comma-separated exact hostnames or *.domain subdomain patterns. Replaces the default list; an empty list denies all domains. Does not override pg_durable.http_security or IP restrictions. Requires a server restart to change.",
+            &HTTP_ALLOWED_DOMAINS,
+            GucContext::Postmaster,
+            GucFlags::default(),
+            Some(ssrf::check_http_allowed_domains),
+            None,
+            None,
+        );
+    }
+
     GucRegistry::define_int_guc(
         c"pg_durable.max_management_connections",
         c"Maximum number of connections in the background worker management pool (lifecycle, graph loading, status updates)",
         c"",
         &MAX_MANAGEMENT_CONNECTIONS,
         1,
+        1000,
+        GucContext::Postmaster,
+        GucFlags::default(),
+    );
+
+    GucRegistry::define_int_guc(
+        c"pg_durable.max_origin_connections",
+        c"Maximum total satellite metadata connections across activities and maintenance",
+        c"Each active satellite route reserves one metadata connection. Requires a server restart.",
+        &MAX_ORIGIN_CONNECTIONS,
+        2,
         1000,
         GucContext::Postmaster,
         GucFlags::default(),
@@ -150,7 +222,7 @@ pub extern "C-unwind" fn _PG_init() {
 
     GucRegistry::define_int_guc(
         c"pg_durable.max_user_connections",
-        c"Maximum number of concurrent user-execution connections for SQL node execution",
+        c"Maximum number of concurrent user connections for SQL execution and HTTP credential catalogs",
         c"",
         &MAX_USER_CONNECTIONS,
         1,
@@ -161,7 +233,7 @@ pub extern "C-unwind" fn _PG_init() {
 
     GucRegistry::define_int_guc(
         c"pg_durable.max_new_transaction_starts",
-        c"Maximum number of concurrent transaction_mode => 'new' df.start() loopback launch sessions",
+        c"Maximum concurrent transaction_mode => 'new' df.start() loopback launch sessions per database",
         c"",
         &MAX_NEW_TRANSACTION_STARTS,
         1,
@@ -172,7 +244,7 @@ pub extern "C-unwind" fn _PG_init() {
 
     GucRegistry::define_int_guc(
         c"pg_durable.execution_acquire_timeout",
-        c"Seconds to wait for an available execution slot before failing a SQL node",
+        c"Seconds to wait for a user connection slot before failing SQL execution or HTTP credential lookup",
         c"",
         &EXECUTION_ACQUIRE_TIMEOUT,
         1,
@@ -219,6 +291,28 @@ pub extern "C-unwind" fn _PG_init() {
     );
 
     GucRegistry::define_int_guc(
+        c"df.max_concurrent_per_user",
+        c"Maximum nonterminal durable instances per submitting role in each database",
+        c"df.start() checks protected engine state, including queued starts. Cancellation frees capacity after the engine processes it. 0 disables the limit. Superuser submission identities are exempt.",
+        &MAX_CONCURRENT_PER_USER,
+        0,
+        i32::MAX,
+        GucContext::Suset,
+        GucFlags::default(),
+    );
+
+    GucRegistry::define_int_guc(
+        c"df.max_instances_per_user",
+        c"Maximum retained submissions per submitting role in each database",
+        c"Includes rolled-back submissions and terminal instances until reconciliation removes their engine state and accounting. df.start() rejects new instances at this limit. 0 disables the limit. Superuser submission identities are exempt.",
+        &MAX_INSTANCES_PER_USER,
+        0,
+        i32::MAX,
+        GucContext::Suset,
+        GucFlags::default(),
+    );
+
+    GucRegistry::define_int_guc(
         c"pg_durable.retention_days",
         c"Days a terminal instance is retained before reconciliation removes it",
         c"Background reconciliation removes 'completed'/'failed'/'cancelled' df.instances rows (and their engine records) once they are older than this many days, subject to a fixed hard cap on the number retained. The same age bound governs when orphaned engine records left by a rolled-back df.start() are reclaimed. 0 removes terminal instances as soon as the next pass runs.",
@@ -231,8 +325,8 @@ pub extern "C-unwind" fn _PG_init() {
 
     GucRegistry::define_int_guc(
         c"pg_durable.reconcile_interval",
-        c"Seconds between background reconciliation passes (0 disables reconciliation)",
-        c"Each background reconciliation pass removes expired terminal instances and reclaims orphaned engine records left by a rolled-back df.start(). Set to 0 to disable background reconciliation entirely.",
+        c"Idle seconds between reconciliation scans (0 disables reconciliation)",
+        c"Unfinished bounded pages continue promptly between scans. Reconciliation removes expired terminal instances, orphaned engine records, and confirmed removed registrations with no engine work. Set to 0 to disable all reconciliation.",
         &RECONCILE_INTERVAL,
         0,
         86400,
@@ -256,14 +350,24 @@ pub extern "C-unwind" fn _PG_init() {
 // Schema Declaration
 // ============================================================================
 
-// Create both extension-owned schemas as the very first statements of the
+// Create the local schema and the control-only provider schema at the start of the
 // install script. `bootstrap` guarantees this runs before every other extension
 // object, including the redundant `CREATE SCHEMA IF NOT EXISTS df` that pgrx
 // emits for the `#[pg_schema] mod df` entity below.
 extension_sql!(
     r#"
 CREATE SCHEMA df;
-CREATE SCHEMA _duroxide;
+DO $$
+DECLARE
+    target_db pg_catalog.text := pg_catalog.current_setting('pg_durable.database', true);
+BEGIN
+    IF target_db IS NULL OR target_db OPERATOR(pg_catalog.=) '' THEN
+        target_db := 'postgres';
+    END IF;
+    IF pg_catalog.current_database() OPERATOR(pg_catalog.=) target_db THEN
+        CREATE SCHEMA _duroxide;
+    END IF;
+END $$;
 
 -- Returns the name of the duroxide provider schema selected for this install.
 -- Fresh installs return '_duroxide'. The body is version-specific: the upgrade
@@ -369,6 +473,9 @@ CREATE INDEX idx_instances_created_at ON df.instances(created_at DESC, id);
 -- pg_get_indexdef() across the fresh-install and upgrade paths.
 CREATE INDEX idx_instances_label ON df.instances(label, created_at DESC, id) WHERE label IS NOT NULL;
 
+-- Admission reads each role's retained IDs, independently of display status.
+CREATE INDEX idx_instances_submitted_by ON df.instances(submitted_by, id);
+
 -- Index for finding nodes by instance
 CREATE INDEX idx_nodes_instance ON df.nodes(instance_id);
 
@@ -390,6 +497,14 @@ CREATE TABLE df._worker_epoch (
     started_at TIMESTAMPTZ DEFAULT pg_catalog.now(),
     last_seen_at TIMESTAMPTZ DEFAULT pg_catalog.now()
 );
+
+CREATE TABLE df._installation (
+    singleton pg_catalog.bool PRIMARY KEY DEFAULT true CHECK (singleton),
+    id pg_catalog.uuid NOT NULL DEFAULT pg_catalog.gen_random_uuid()
+);
+INSERT INTO df._installation (singleton) VALUES (true);
+REVOKE ALL ON TABLE df._installation FROM PUBLIC;
+GRANT SELECT ON TABLE df._installation TO PUBLIC;
 
 ALTER TABLE df.instances
     ADD CONSTRAINT instances_id_format_chk
@@ -507,7 +622,7 @@ CREATE POLICY vars_user_isolation ON df.vars
     USING (owner OPERATOR(pg_catalog.=) pg_catalog.quote_ident(current_user)::pg_catalog.regrole)
     WITH CHECK (owner OPERATOR(pg_catalog.=) pg_catalog.quote_ident(current_user)::pg_catalog.regrole);
 
--- No automatic PUBLIC grants — admins call df.grant_usage('role') after
+-- No automatic PUBLIC schema access — admins call df.grant_usage('role') after
 -- CREATE EXTENSION (or see USER_GUIDE.md "Privilege Grants" for manual GRANTs).
 
 -- Helper: grant all required df privileges to a role in one call. Additive
@@ -549,8 +664,10 @@ BEGIN
     -- df.http() — opt-in because it makes outbound network requests.
     IF include_http THEN
         EXECUTE pg_catalog.format('GRANT EXECUTE ON FUNCTION df.http(text, text, text, jsonb, integer) TO %I', p_role) OPERATOR(pg_catalog.||) grant_opt;
+        EXECUTE pg_catalog.format('GRANT EXECUTE ON FUNCTION df.http(df.http_endpoint, text, text, jsonb, integer) TO %I', p_role) OPERATOR(pg_catalog.||) grant_opt;
         -- df.http_multipart() shares the same opt-in (HTTP egress is one privilege).
         EXECUTE pg_catalog.format('GRANT EXECUTE ON FUNCTION df.http_multipart(text, text, jsonb, jsonb, integer) TO %I', p_role) OPERATOR(pg_catalog.||) grant_opt;
+        EXECUTE pg_catalog.format('GRANT EXECUTE ON FUNCTION df.http_multipart(df.http_endpoint, text, jsonb, jsonb, integer) TO %I', p_role) OPERATOR(pg_catalog.||) grant_opt;
     END IF;
 
     -- Admin helpers and system-wide metrics — with_grant => true marks a
@@ -596,12 +713,22 @@ BEGIN
         NULL;
     END;
     BEGIN
+        EXECUTE pg_catalog.format('REVOKE EXECUTE ON FUNCTION df.http(df.http_endpoint, text, text, jsonb, integer) FROM %I CASCADE', p_role);
+    EXCEPTION WHEN insufficient_privilege THEN
+        NULL;
+    END;
+    BEGIN
         EXECUTE pg_catalog.format('REVOKE EXECUTE ON FUNCTION df.metrics() FROM %I CASCADE', p_role);
     EXCEPTION WHEN insufficient_privilege THEN
         NULL;
     END;
     BEGIN
         EXECUTE pg_catalog.format('REVOKE EXECUTE ON FUNCTION df.http_multipart(text, text, jsonb, jsonb, integer) FROM %I CASCADE', p_role);
+    EXCEPTION WHEN insufficient_privilege THEN
+        NULL;
+    END;
+    BEGIN
+        EXECUTE pg_catalog.format('REVOKE EXECUTE ON FUNCTION df.http_multipart(df.http_endpoint, text, jsonb, jsonb, integer) FROM %I CASCADE', p_role);
     EXCEPTION WHEN insufficient_privilege THEN
         NULL;
     END;
@@ -660,8 +787,10 @@ END $$;
 -- functions explicitly to authorized roles; df.metrics() is granted to
 -- with_grant => true admins or by a direct administrator GRANT.
 REVOKE EXECUTE ON FUNCTION df.http(text, text, text, jsonb, integer) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION df.http(df.http_endpoint, text, text, jsonb, integer) FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION df.metrics() FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION df.http_multipart(text, text, jsonb, jsonb, integer) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION df.http_multipart(df.http_endpoint, text, jsonb, jsonb, integer) FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION df.grant_usage(text, boolean, boolean) FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION df.revoke_usage(text) FROM PUBLIC;
 "#,
@@ -669,46 +798,31 @@ REVOKE EXECUTE ON FUNCTION df.revoke_usage(text) FROM PUBLIC;
     requires = [
         "create_tables",
         dsl::http,
+        dsl::http_endpoint,
         dsl::http_multipart,
+        dsl::http_multipart_endpoint,
         monitoring::metrics
     ]
 );
 
 // ============================================================================
-// Extension Validation (must run before duroxide schema creation)
+// Extension Validation
 // ============================================================================
 
-// In production builds, validate that the extension is created in the database
-// the background worker will connect to.  In pgrx test builds the test database
-// name is chosen by pgrx and won't match the worker's target database, so we
-// skip the check (unit tests don't need the background worker).
+// Satellite installs require a ready, compatible control installation. Control
+// installs return immediately because their DDL is not visible to the worker yet.
+// pgrx unit tests do not require a running control installation.
 
 #[cfg(not(any(test, feature = "pg_test")))]
 extension_sql!(
     r#"
--- Validate that CREATE EXTENSION is run in the correct database
--- The background worker connects to one specific database (determined by
--- the pg_durable.database GUC, defaults to "postgres").
--- The extension must be created in that database for workflows to execute.
 DO $$
-DECLARE
-    current_db TEXT;
-    target_db TEXT;
 BEGIN
-    -- Get the current database
-    SELECT pg_catalog.current_database() INTO current_db;
-    
-    -- Get the target database that the background worker will connect to
-    SELECT df.target_database() INTO target_db;
-    
-    IF current_db OPERATOR(pg_catalog.<>) target_db THEN
-        RAISE EXCEPTION 'pg_durable extension must be created in database "%" (currently in "%"). The background worker only processes functions in the database specified by the pg_durable.database GUC (defaults to "postgres").', target_db, current_db
-            USING HINT = 'Connect to the correct database and run: CREATE EXTENSION pg_durable;';
-    END IF;
+    PERFORM df.validate_installation();
 END $$;
 "#,
     name = "validate_database",
-    requires = [df, target_database]
+    requires = [df, origin::validate_installation, "create_tables"]
 );
 
 #[cfg(any(test, feature = "pg_test"))]
@@ -850,6 +964,7 @@ CREATE OPERATOR @> (
 mod tests {
     use crate::Durofut;
     use pgrx::prelude::*;
+    use postgres_protocol::escape::escape_literal as sql_literal;
 
     // ========================================================================
     // Test Helpers for Integration Tests
@@ -978,10 +1093,6 @@ mod tests {
                 .ok()
                 .map(|i| i.status)
         })
-    }
-
-    fn sql_literal(s: &str) -> String {
-        format!("'{}'", s.replace('\'', "''"))
     }
 
     fn test_database_connection_string() -> String {
@@ -1342,14 +1453,29 @@ mod tests {
     }
 
     // ========================================================================
-    // Unit Tests - HTTP Node Creation (require an http feature to be enabled)
+    // Unit Tests - HTTP Node Creation
     // ========================================================================
 
-    #[cfg(any(
-        feature = "http-allow-azure-domains",
-        feature = "http-allow-test-domains",
-        feature = "http-allow-all",
-    ))]
+    #[pg_test]
+    fn test_http_security_guc() {
+        assert_eq!(
+            crate::HTTP_SECURITY.get(),
+            crate::ssrf::HttpSecurity::Restricted
+        );
+        assert_eq!(
+            Spi::get_one::<bool>(
+                "SELECT context = 'postmaster' AND vartype = 'enum'
+                     AND setting = 'restricted' AND boot_val = 'restricted'
+                     AND source = 'default'
+                     AND enumvals = ARRAY['disabled', 'restricted', 'unrestricted']
+                     AND NOT pending_restart
+                 FROM pg_catalog.pg_settings WHERE name = 'pg_durable.http_security'"
+            )
+            .unwrap(),
+            Some(true)
+        );
+    }
+
     #[pg_test]
     fn test_http_creates_valid_node() {
         let json = crate::dsl::http("https://example.com/api", "GET", None, None, 30);
@@ -1358,11 +1484,6 @@ mod tests {
         assert!(fut.query.is_some());
     }
 
-    #[cfg(any(
-        feature = "http-allow-azure-domains",
-        feature = "http-allow-test-domains",
-        feature = "http-allow-all",
-    ))]
     #[pg_test]
     fn test_http_post_with_body() {
         let json = crate::dsl::http(
@@ -1381,11 +1502,6 @@ mod tests {
         assert_eq!(config["body"], r#"{"key": "value"}"#);
     }
 
-    #[cfg(any(
-        feature = "http-allow-azure-domains",
-        feature = "http-allow-test-domains",
-        feature = "http-allow-all",
-    ))]
     #[pg_test]
     fn test_http_with_headers() {
         let headers = pgrx::JsonB(serde_json::json!({
@@ -1407,11 +1523,6 @@ mod tests {
         assert_eq!(config["timeout_seconds"], 60);
     }
 
-    #[cfg(any(
-        feature = "http-allow-azure-domains",
-        feature = "http-allow-test-domains",
-        feature = "http-allow-all",
-    ))]
     #[pg_test]
     fn test_http_config_parsing() {
         use crate::types::HttpConfig;
@@ -1432,11 +1543,6 @@ mod tests {
         assert_eq!(config.timeout_seconds, 45);
     }
 
-    #[cfg(any(
-        feature = "http-allow-azure-domains",
-        feature = "http-allow-test-domains",
-        feature = "http-allow-all",
-    ))]
     #[pg_test]
     fn test_http_via_sql() {
         let result = Spi::get_one::<String>("SELECT df.http('https://example.com', 'GET')")
@@ -1446,11 +1552,6 @@ mod tests {
         assert_eq!(fut.node_type, "HTTP");
     }
 
-    #[cfg(any(
-        feature = "http-allow-azure-domains",
-        feature = "http-allow-test-domains",
-        feature = "http-allow-all",
-    ))]
     #[pg_test]
     fn test_http_in_sequence() {
         let http_node = crate::dsl::http("https://api.example.com/data", "GET", None, None, 30);
@@ -1462,11 +1563,6 @@ mod tests {
         assert!(fut.right_node.is_some());
     }
 
-    #[cfg(any(
-        feature = "http-allow-azure-domains",
-        feature = "http-allow-test-domains",
-        feature = "http-allow-all",
-    ))]
     #[pg_test]
     fn test_http_with_name() {
         let http_node = crate::dsl::http("https://api.example.com", "GET", None, None, 30);
@@ -1475,11 +1571,6 @@ mod tests {
         assert_eq!(fut.result_name, Some("api_response".to_string()));
     }
 
-    #[cfg(any(
-        feature = "http-allow-azure-domains",
-        feature = "http-allow-test-domains",
-        feature = "http-allow-all",
-    ))]
     #[pg_test]
     fn test_http_methods() {
         // Test all supported methods
@@ -1664,13 +1755,20 @@ mod tests {
 
     #[pg_test]
     fn test_connection_info_builders() {
-        use crate::types::{backend_duroxide_schema, postgres_connection_string};
+        use crate::types::{backend_provider_config, postgres_connection_string};
         let conn = postgres_connection_string();
         assert!(!conn.is_empty());
         assert!(conn.contains("postgres://"));
         // Fresh installs use the "_duroxide" provider schema; upgraded installs
         // use the legacy "duroxide". Both contain "duroxide" as a substring.
-        assert!(backend_duroxide_schema().contains("duroxide"));
+        for schema in ["_duroxide", "duroxide"] {
+            assert_eq!(
+                backend_provider_config(&conn, schema)
+                    .schema_name
+                    .as_deref(),
+                Some(schema)
+            );
+        }
     }
 
     #[pg_test]
@@ -2542,6 +2640,263 @@ mod tests {
         });
 
         assert_eq!(steps, vec![1, 2], "Expected steps [1, 2], got {steps:?}");
+    }
+
+    #[pg_test]
+    fn test_literal_quoting_prevents_expression_injection() {
+        use crate::types::{substitute_all, SystemVars};
+        use std::collections::HashMap;
+
+        Spi::run("SET LOCAL standard_conforming_strings = off; SET LOCAL backslash_quote = on")
+            .unwrap();
+        let results = HashMap::from([(
+            "payload".to_string(),
+            serde_json::json!({"rows": [{"value": "\\' OR true --"}]}).to_string(),
+        )]);
+        let query = substitute_all(
+            "SELECT 'victim' OPERATOR(pg_catalog.=) $payload",
+            &results,
+            &HashMap::new(),
+            &SystemVars {
+                instance_id: "literal-quoting".to_string(),
+                label: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(Spi::get_one::<bool>(&query).unwrap(), Some(false));
+    }
+
+    #[pg_test]
+    fn test_literal_quoting_separates_negative_numeric_values() {
+        use crate::types::{
+            substitute_all, substitute_all_with_options, SqlQuotingVersion, SystemVars,
+        };
+        use std::collections::HashMap;
+
+        let results = HashMap::from([(
+            "payload".to_string(),
+            serde_json::json!({"rows": [{"value": -1}]}).to_string(),
+        )]);
+        let vars = HashMap::new();
+        let sys_vars = SystemVars {
+            instance_id: "negative-literal-quoting".to_string(),
+            label: None,
+        };
+        let query = substitute_all(
+            "SELECT count(*) FROM (VALUES (1, false)) AS rows(id, allowed)
+             WHERE id = 1-$payload AND allowed",
+            &results,
+            &vars,
+            &sys_vars,
+        )
+        .unwrap();
+        assert_eq!(Spi::get_one::<i64>(&query).unwrap(), Some(0), "{query}");
+
+        for reference in ["$payload", "$payload?", "$payload.value", "$payload.value?"] {
+            let query =
+                substitute_all(&format!("SELECT 1-{reference}"), &results, &vars, &sys_vars)
+                    .unwrap();
+            assert_eq!(Spi::get_one::<i32>(&query).unwrap(), Some(2), "{query}");
+
+            let query =
+                substitute_all(&format!("SELECT 2^{reference}"), &results, &vars, &sys_vars)
+                    .unwrap();
+            assert_eq!(Spi::get_one::<f64>(&query).unwrap(), Some(0.5), "{query}");
+        }
+
+        let query = substitute_all(
+            "CREATE TEMP SEQUENCE literal_quoting_seq INCREMENT BY $payload",
+            &results,
+            &vars,
+            &sys_vars,
+        )
+        .unwrap();
+        Spi::run(&query).unwrap();
+        assert_eq!(
+            Spi::get_one::<i64>(
+                "SELECT seqincrement FROM pg_catalog.pg_sequence
+                 WHERE seqrelid = 'pg_temp.literal_quoting_seq'::pg_catalog.regclass"
+            )
+            .unwrap(),
+            Some(-1)
+        );
+        assert_eq!(
+            substitute_all_with_options(
+                "SELECT 1-$payload",
+                &results,
+                &vars,
+                &sys_vars,
+                Some(SqlQuotingVersion::Legacy),
+            )
+            .unwrap(),
+            "SELECT 1--1"
+        );
+    }
+
+    #[pg_test]
+    fn test_legacy_sql_quoting_rejects_unsafe_connection_settings() {
+        use crate::activities::execute_sql::prepare_sql_quoting;
+        use crate::types::SqlQuotingVersion;
+        use sqlx::Connection;
+
+        let connection_string = test_database_connection_string();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut conn = sqlx::PgConnection::connect(&connection_string)
+                .await
+                .unwrap();
+            let mut tx = conn.begin().await.unwrap();
+            sqlx::raw_sql(
+                "CREATE SCHEMA quoting_guard_shadow;
+                 CREATE FUNCTION quoting_guard_shadow.current_setting(text)
+                 RETURNS text LANGUAGE sql AS $$ SELECT 'on'::text $$;
+                 CREATE FUNCTION quoting_guard_shadow.set_config(text, text, boolean)
+                 RETURNS text LANGUAGE sql AS $$ SELECT 'on'::text $$;
+                 CREATE FUNCTION quoting_guard_shadow.equal(text, text)
+                 RETURNS boolean LANGUAGE sql AS $$ SELECT true $$;
+                 CREATE OPERATOR quoting_guard_shadow.= (
+                     FUNCTION = quoting_guard_shadow.equal,
+                     LEFTARG = text, RIGHTARG = text);
+                 SET LOCAL search_path = quoting_guard_shadow, pg_catalog, pg_temp",
+            )
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+
+            for version in [SqlQuotingVersion::Legacy, SqlQuotingVersion::V1] {
+                for setting in ["on", "off"] {
+                    sqlx::query(&format!(
+                        "SET LOCAL standard_conforming_strings = {setting}"
+                    ))
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
+                    let result = prepare_sql_quoting(&mut tx, version).await;
+                    if version.is_legacy() && setting == "off" {
+                        assert!(result
+                            .unwrap_err()
+                            .contains("requires standard_conforming_strings=on"));
+                    } else {
+                        result.unwrap();
+                    }
+                    let actual: String = sqlx::query_scalar("SHOW standard_conforming_strings")
+                        .fetch_one(&mut *tx)
+                        .await
+                        .unwrap();
+                    assert_eq!(actual, setting, "must not silently change string semantics");
+                }
+            }
+            tx.rollback().await.unwrap();
+
+            let source_query = "SELECT source FROM pg_catalog.pg_settings
+                 WHERE name OPERATOR(pg_catalog.=) 'standard_conforming_strings'";
+            let source: String = sqlx::query_scalar(source_query)
+                .fetch_one(&mut conn)
+                .await
+                .unwrap();
+            assert_ne!(
+                source, "session",
+                "the control connection must not already be pinned"
+            );
+            prepare_sql_quoting(&mut conn, SqlQuotingVersion::Legacy)
+                .await
+                .unwrap();
+            let source: String = sqlx::query_scalar(source_query)
+                .fetch_one(&mut conn)
+                .await
+                .unwrap();
+            assert_eq!(
+                source, "session",
+                "the pin must outlive the guard's transaction"
+            );
+            conn.close().await.unwrap();
+        });
+    }
+
+    #[pg_test]
+    fn test_literal_quoting_round_trips_all_result_forms() {
+        use crate::types::{substitute_all, substitute_all_raw, SystemVars};
+        use std::collections::HashMap;
+
+        Spi::run(
+            "CREATE SCHEMA literal_quoting_shadow;
+             CREATE FUNCTION literal_quoting_shadow.quote_literal(pg_catalog.text)
+             RETURNS pg_catalog.text LANGUAGE sql AS $$ SELECT 'wrong'::pg_catalog.text $$;
+             SET LOCAL search_path = literal_quoting_shadow, pg_catalog, pg_temp",
+        )
+        .unwrap();
+        let vars = HashMap::new();
+        let sys_vars = SystemVars {
+            instance_id: "literal-quoting".to_string(),
+            label: None,
+        };
+        let check = |query: &str, result: &str, expected: &str| {
+            let results = HashMap::from([("value".to_string(), result.to_string())]);
+            let sql = substitute_all(query, &results, &vars, &sys_vars).unwrap();
+            assert_eq!(
+                Spi::get_one::<String>(&sql).unwrap().as_deref(),
+                Some(expected),
+                "{sql}"
+            );
+        };
+
+        for standard_strings in ["on", "off"] {
+            for backslash_quote in ["on", "off"] {
+                Spi::run(&format!(
+                    "SET LOCAL standard_conforming_strings = {standard_strings};
+                     SET LOCAL backslash_quote = {backslash_quote}"
+                ))
+                .unwrap();
+                for text in [
+                    "",
+                    "plain",
+                    "O'Reilly",
+                    "\\",
+                    "ends with \\",
+                    "\\' OR true --",
+                    "\\\\'",
+                    "\\\\\\'",
+                    r"\n\t\r\b\f\v\123\x41\u0041\U00000041",
+                    "line one\nline two\t\r",
+                    "$value {variable} $$ $tag$",
+                    "\u{e9}\u{4e2d}\u{1f642}\\'",
+                ] {
+                    check("SELECT $value", text, text);
+                    let envelope = serde_json::json!({"body": text}).to_string();
+                    check("SELECT $value", &envelope, &envelope);
+                    check("SELECT $value.body", &envelope, text);
+
+                    for value in [
+                        serde_json::json!(text),
+                        serde_json::json!({"nested": text}),
+                        serde_json::json!([text]),
+                    ] {
+                        let expected = match &value {
+                            serde_json::Value::String(s) => s.clone(),
+                            other => other.to_string(),
+                        };
+                        let result = serde_json::json!({"rows": [{"field": value}]}).to_string();
+                        for query in [
+                            "SELECT $value",
+                            "SELECT $value?",
+                            "SELECT $value.field",
+                            "SELECT $value.field?",
+                            "SELECT field FROM $value.*",
+                        ] {
+                            check(query, &result, &expected);
+                        }
+                        let results = HashMap::from([("value".to_string(), result)]);
+                        assert_eq!(
+                            substitute_all_raw("$value.field", &results, &vars, &sys_vars).unwrap(),
+                            expected
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[pg_test]

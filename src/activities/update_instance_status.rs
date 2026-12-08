@@ -21,6 +21,10 @@ pub async fn execute(
 
     let instance_id = input["instance_id"].as_str().ok_or("Missing instance_id")?;
     let status = input["status"].as_str().ok_or("Missing status")?;
+    let origin = crate::origin::Origin::from_engine_id(ctx.instance_id())?;
+    let mut tx = crate::origin::begin_metadata(&pool, origin.as_ref())
+        .await
+        .map_err(|error| format!("Instance status origin validation failed: {error}"))?;
 
     ctx.trace_info(format!(
         "Updating instance {instance_id} status to {status}"
@@ -32,23 +36,28 @@ pub async fn execute(
     let query = if status == "completed" {
         sqlx::query(
             "UPDATE df.instances
-             SET status = $1, completed_at = now(), updated_at = now()
-             WHERE id = $2 AND status NOT IN ('completed', 'failed', 'cancelled')",
+             SET status = $1, completed_at = pg_catalog.now(), updated_at = pg_catalog.now()
+             WHERE id OPERATOR(pg_catalog.=) $2
+               AND status OPERATOR(pg_catalog.<>) ALL (ARRAY['completed', 'failed', 'cancelled'])",
         )
         .bind(status)
         .bind(instance_id)
     } else {
         sqlx::query(
             "UPDATE df.instances
-             SET status = $1, updated_at = now()
-             WHERE id = $2 AND status NOT IN ('completed', 'failed', 'cancelled')",
+             SET status = $1, updated_at = pg_catalog.now()
+             WHERE id OPERATOR(pg_catalog.=) $2
+               AND status OPERATOR(pg_catalog.<>) ALL (ARRAY['completed', 'failed', 'cancelled'])",
         )
         .bind(status)
         .bind(instance_id)
     };
 
-    match query.execute(pool.as_ref()).await {
+    match query.execute(&mut *tx).await {
         Ok(_) => {
+            tx.commit()
+                .await
+                .map_err(|error| format!("Instance status commit failed: {error}"))?;
             ctx.trace_info(format!("Instance {instance_id} status updated to {status}"));
             Ok(format!("Status updated to {status}"))
         }

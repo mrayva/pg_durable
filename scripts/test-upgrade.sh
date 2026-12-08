@@ -21,11 +21,14 @@
 # Prerequisites:
 #   - cargo pgrx init (PostgreSQL installed)
 #   - sql/pg_durable--<first>.sql (first version install SQL for current major) exists
+#   - Python 3.11+ and the previous release tag (git fetch origin --tags)
 
 set -e
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+
+. "$SCRIPT_DIR/pg-common.sh"
 
 # Defaults
 PG_VERSION="17"
@@ -57,6 +60,8 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
+
+lock_local_postgres "$SCRIPT_DIR/test-upgrade.sh"
 
 # pgrx settings
 PGRX_HOME="$HOME/.pgrx"
@@ -256,6 +261,7 @@ cleanup() {
         echo -e "${GREEN}PostgreSQL left running on port $PG_PORT${NC}"
         echo "Connect: $PSQL -h localhost -p $PG_PORT -d $PG_DB"
         echo "Stop:    ./scripts/pg-stop.sh"
+        warn_unreserved_postgres
     fi
 }
 trap cleanup EXIT
@@ -263,7 +269,7 @@ trap cleanup EXIT
 # Build and install the current version
 echo -e "${YELLOW}Building and installing extension (v${CURRENT_VERSION})...${NC}"
 cd "$PROJECT_DIR"
-cargo pgrx install --pg-config="$PG_CONFIG" --features http-allow-test-domains >/dev/null 2>&1
+cargo pgrx install --pg-config="$PG_CONFIG" >/dev/null 2>&1
 
 # Copy checked-in install SQL fixtures to the extension directory so older
 # schemas from previous majors can be reconstructed during upgrade tests.
@@ -301,8 +307,10 @@ if [ -f "$DATA_DIR/postgresql.conf" ]; then
     # postgresql.conf. Without this, the connlimit-* phases' max_duroxide_connections=1
     # causes the BGW to refuse to start (breaking the B1 wait-for-readiness check),
     # and the reconcile phase's aggressive reconcile_interval/retention_days would
-    # remove terminal instances mid-test and make df.result() flaky.
-    sed -i.bak '/^[#[:space:]]*pg_durable\.max_/d; /^[#[:space:]]*pg_durable\.execution_/d; /^[#[:space:]]*pg_durable\.reconcile_/d; /^[#[:space:]]*pg_durable\.retention_/d' "$DATA_DIR/postgresql.conf"
+    # remove terminal instances mid-test and make df.result() flaky. HTTP phases
+    # can leave a custom domain list or a non-default HTTP security mode.
+    sed -i.bak '/^[#[:space:]]*pg_durable\.max_/d; /^[#[:space:]]*pg_durable\.execution_/d; /^[#[:space:]]*pg_durable\.reconcile_/d; /^[#[:space:]]*pg_durable\.retention_/d; /^[#[:space:]]*pg_durable\.http_allowed_domains[[:space:]]*=/d; /^[#[:space:]]*pg_durable\.http_security[[:space:]]*=/d' "$DATA_DIR/postgresql.conf"
+    echo "pg_durable.http_security = 'restricted'" >> "$DATA_DIR/postgresql.conf"
 fi
 
 # If the server is already running, restart it so both the freshly installed
@@ -495,6 +503,61 @@ create_extension_at_version() {
 # ordinal_position) don't cause spurious diffs between the upgrade and
 # fresh-install snapshots.
 SCHEMA_QUERY="
+SELECT 'fdw' AS obj_type,
+             wrapper.fdwname,
+             pg_catalog.pg_get_userbyid(wrapper.fdwowner),
+             wrapper.fdwhandler::pg_catalog.regprocedure::text,
+             wrapper.fdwvalidator::pg_catalog.regprocedure::text,
+             wrapper.fdwoptions::text,
+             EXISTS (
+                     SELECT 1 FROM pg_catalog.pg_depend dependency
+                     JOIN pg_catalog.pg_extension extension ON extension.oid = dependency.refobjid
+                     WHERE dependency.classid = 'pg_catalog.pg_foreign_data_wrapper'::pg_catalog.regclass
+                         AND dependency.objid = wrapper.oid
+                         AND dependency.refclassid = 'pg_catalog.pg_extension'::pg_catalog.regclass
+                         AND dependency.deptype = 'e' AND extension.extname = 'pg_durable'
+             )::text
+FROM pg_catalog.pg_foreign_data_wrapper wrapper
+WHERE wrapper.fdwname = 'pg_durable_fdw';
+
+SELECT 'grant_fdw', wrapper.fdwname,
+             CASE WHEN privilege.grantee = 0 THEN 'PUBLIC' ELSE pg_catalog.pg_get_userbyid(privilege.grantee) END,
+             privilege.privilege_type, privilege.is_grantable::text,
+             pg_catalog.pg_get_userbyid(privilege.grantor), ''
+FROM pg_catalog.pg_foreign_data_wrapper wrapper
+CROSS JOIN LATERAL pg_catalog.aclexplode(COALESCE(wrapper.fdwacl, pg_catalog.acldefault('F', wrapper.fdwowner))) privilege
+WHERE wrapper.fdwname = 'pg_durable_fdw'
+ORDER BY 2, 3, 4, 6;
+
+SELECT 'endpoint_server', server.srvname,
+             pg_catalog.pg_get_userbyid(server.srvowner),
+             server.srvtype, server.srvversion,
+             ARRAY(SELECT option_name || '=' || option_value FROM pg_catalog.pg_options_to_table(server.srvoptions) ORDER BY option_name)::text, ''
+FROM pg_catalog.pg_foreign_server server
+JOIN pg_catalog.pg_foreign_data_wrapper wrapper ON wrapper.oid = server.srvfdw
+WHERE wrapper.fdwname = 'pg_durable_fdw'
+ORDER BY server.srvname;
+
+SELECT 'grant_endpoint_server', server.srvname,
+             CASE WHEN privilege.grantee = 0 THEN 'PUBLIC' ELSE pg_catalog.pg_get_userbyid(privilege.grantee) END,
+             privilege.privilege_type, privilege.is_grantable::text,
+             pg_catalog.pg_get_userbyid(privilege.grantor), ''
+FROM pg_catalog.pg_foreign_server server
+JOIN pg_catalog.pg_foreign_data_wrapper wrapper ON wrapper.oid = server.srvfdw
+CROSS JOIN LATERAL pg_catalog.aclexplode(COALESCE(server.srvacl, pg_catalog.acldefault('S', server.srvowner))) privilege
+WHERE wrapper.fdwname = 'pg_durable_fdw'
+ORDER BY 2, 3, 4, 6;
+
+SELECT 'endpoint_mapping', server.srvname,
+             CASE WHEN mapping.umuser = 0 THEN 'PUBLIC' ELSE pg_catalog.pg_get_userbyid(mapping.umuser) END,
+             ARRAY(SELECT option_name FROM pg_catalog.pg_options_to_table(mapping.umoptions) ORDER BY option_name)::text,
+             '', '', ''
+FROM pg_catalog.pg_user_mapping mapping
+JOIN pg_catalog.pg_foreign_server server ON server.oid = mapping.umserver
+JOIN pg_catalog.pg_foreign_data_wrapper wrapper ON wrapper.oid = server.srvfdw
+WHERE wrapper.fdwname = 'pg_durable_fdw'
+ORDER BY 2, 3;
+
 -- Tables and columns (ordinal_position renumbered to avoid dropped-column gaps)
 SELECT 'column' AS obj_type,
        c.table_name,
@@ -529,10 +592,19 @@ WHERE n.nspname = 'df'
     AND NOT EXISTS (
             SELECT 1
             FROM pg_class c
-            WHERE c.reltype = t.oid
+            WHERE c.reltype = t.oid AND c.relkind <> 'c'
     )
 GROUP BY t.typname, t.typtype, t.typbasetype, t.typtypmod
 ORDER BY t.typname;
+
+SELECT 'composite_field', t.typname, a.attname,
+       pg_catalog.format_type(a.atttypid, a.atttypmod), a.attnum::text
+FROM pg_catalog.pg_type t
+JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace
+JOIN pg_catalog.pg_class c ON c.oid = t.typrelid AND c.relkind = 'c'
+JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid
+WHERE n.nspname = 'df' AND a.attnum > 0 AND NOT a.attisdropped
+ORDER BY t.typname, a.attnum;
 
 -- Constraints
 --
@@ -778,6 +850,17 @@ test_b1_conditional_loop() {
     assert_sql_contains "SELECT df.loop('SELECT 1', 'SELECT false');" '"node_type":"LOOP"'
 }
 
+test_b1_http_construction() {
+    assert_sql_contains "SELECT df.http('https://api.github.com/');" '"node_type":"HTTP"' &&
+    assert_sql_equals \
+        "SELECT (df.http('https://api.github.com/', 'GET', NULL, NULL, 7)::jsonb->>'query')::jsonb->>'timeout_seconds';" \
+        "7"
+}
+
+test_b1_http_options_absent() {
+    assert_sql_equals "SELECT to_regprocedure('df.with_http_options(text,jsonb)') IS NULL;" "t"
+}
+
 test_b1_dsl_chain() {
     assert_sql_contains "SELECT df.sql('SELECT 1') ~> df.sql('SELECT 2');" '"node_type":"THEN"'
 }
@@ -869,6 +952,49 @@ test_b1_status_instance() {
     assert_sql_equals "SELECT df.status('${B1_INSTANCE_ID}');" "completed"
 }
 
+test_b1_start_limits() {
+    run_sql_capture "
+        BEGIN;
+        CREATE ROLE upgrade_start_limits LOGIN;
+        SELECT df.grant_usage('upgrade_start_limits');
+        SET LOCAL df.max_concurrent_per_user = 1;
+        SET LOCAL df.max_instances_per_user = 0;
+        SET LOCAL ROLE upgrade_start_limits;
+        DO \$\$
+        BEGIN
+            PERFORM df.start('SELECT 1');
+            UPDATE df.instances SET status = 'completed';
+            BEGIN
+                PERFORM df.start('SELECT 1');
+                RAISE EXCEPTION 'legacy df.start bypassed concurrency quota';
+            EXCEPTION WHEN configuration_limit_exceeded THEN
+                IF SQLERRM NOT LIKE '%has 1 active instances (limit 1)%' THEN
+                    RAISE;
+                END IF;
+            END;
+        END \$\$;
+        RESET ROLE;
+        SET LOCAL df.max_concurrent_per_user = 0;
+        SET LOCAL df.max_instances_per_user = 2;
+        SET LOCAL ROLE upgrade_start_limits;
+        SAVEPOINT quota_rollback;
+        SELECT df.start('SELECT 1');
+        ROLLBACK TO quota_rollback;
+        DO \$\$
+        BEGIN
+            BEGIN
+                PERFORM df.start('SELECT 1');
+                RAISE EXCEPTION 'legacy df.start bypassed retained quota after savepoint rollback';
+            EXCEPTION WHEN configuration_limit_exceeded THEN
+                IF SQLERRM NOT LIKE '%has 2 retained instances (limit 2)%' THEN
+                    RAISE;
+                END IF;
+            END;
+        END \$\$;
+        ROLLBACK;
+    " >/dev/null
+}
+
 test_b1_result() {
     assert_sql_contains "SELECT df.result('${B1_INSTANCE_ID}');" "test_value"
 }
@@ -884,6 +1010,153 @@ test_b1_list_instances() {
 test_b1_instance_info() {
     assert_sql_equals "SELECT lower(status) FROM df.instance_info('${B1_INSTANCE_ID}');" "completed"
 }
+
+test_b1_mixed_version_multidb() (
+    local control_db="$PG_DB"
+    local satellite_db="_upgrade_multidb_test"
+    local satellite_created=false
+    local control_table_created=false
+    local control_id satellite_id satellite_engine_id
+    local sql_client=("$PSQL" -X -h localhost -p "$PG_PORT" -U postgres -qAt -v ON_ERROR_STOP=1)
+    export PGCONNECT_TIMEOUT=3
+    export PGOPTIONS="${PGOPTIONS:+$PGOPTIONS }-c statement_timeout=8000"
+
+    trap '
+        status=$?
+        if [[ "$satellite_created" == true ]]; then
+            "${sql_client[@]}" -d "$control_db" \
+                -c "DROP DATABASE IF EXISTS _upgrade_multidb_test WITH (FORCE);" >/dev/null || status=1
+        fi
+        if [[ "$control_table_created" == true ]]; then
+            "${sql_client[@]}" -d "$control_db" \
+                -c "DROP TABLE IF EXISTS public._upgrade_multidb_log;" >/dev/null || status=1
+        fi
+        exit "$status"
+    ' EXIT
+
+    assert_sql_equals "SELECT current_database() = df.target_database()
+        AND (SELECT extversion FROM pg_extension WHERE extname = 'pg_durable') = '${B1_VERSION}'
+        AND NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = '_upgrade_multidb_test');" "t" || return 1
+    case "$B1_VERSION" in
+        0.2.[2-8])
+            assert_sql_equals "SELECT to_regclass('df._installation') IS NULL;" "t" || return 1
+            ;;
+    esac
+    if [[ "$B1_VERSION" == "0.2.2" ]]; then
+        assert_sql_equals "SELECT to_regprocedure('df.duroxide_schema()') IS NULL;" "t" || return 1
+    else
+        assert_sql_equals "SELECT df.duroxide_schema();" "duroxide" || return 1
+    fi
+    assert_sql_equals "SELECT to_regnamespace('_duroxide') IS NULL
+        AND EXISTS (SELECT 1 FROM duroxide._worker_ready WHERE schema_version >= 2);" "t" || return 1
+
+    run_sql_capture "DO \$\$ BEGIN
+        IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'df_e2e_user') THEN
+            CREATE ROLE df_e2e_user LOGIN;
+        END IF;
+        IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'df_e2e_user'
+            AND rolcanlogin AND NOT rolsuper AND NOT rolbypassrls) THEN
+            RAISE EXCEPTION 'df_e2e_user must be a non-superuser login without BYPASSRLS';
+        END IF;
+    END \$\$;" >/dev/null || return 1
+    run_sql_capture "CREATE TABLE public._upgrade_multidb_log (
+        marker TEXT PRIMARY KEY, database_name TEXT NOT NULL, role_name TEXT NOT NULL);" >/dev/null || return 1
+    control_table_created=true
+    run_sql_capture "SELECT df.grant_usage('df_e2e_user');
+        GRANT SELECT, INSERT ON public._upgrade_multidb_log TO df_e2e_user;" >/dev/null || return 1
+    run_sql_capture "CREATE DATABASE _upgrade_multidb_test TEMPLATE template0;" >/dev/null || return 1
+    satellite_created=true
+    PG_DB="$satellite_db" run_sql_capture "CREATE EXTENSION pg_durable VERSION '${CURRENT_VERSION}';
+        SELECT df.grant_usage('df_e2e_user');
+        GRANT CONNECT ON DATABASE _upgrade_multidb_test TO df_e2e_user;
+        CREATE TABLE public._upgrade_multidb_log (
+            marker TEXT PRIMARY KEY, database_name TEXT NOT NULL, role_name TEXT NOT NULL);
+        GRANT SELECT, INSERT ON public._upgrade_multidb_log TO df_e2e_user;" >/dev/null || return 1
+    PG_DB="$satellite_db" assert_sql_equals "SELECT
+        (SELECT extversion FROM pg_extension WHERE extname = 'pg_durable') = '${CURRENT_VERSION}'
+        AND (SELECT count(*) FROM df._installation WHERE singleton) = 1
+        AND df.duroxide_schema() = '_duroxide'
+        AND to_regnamespace('duroxide') IS NULL AND to_regnamespace('_duroxide') IS NULL;" "t" || return 1
+
+    control_id=$("${sql_client[@]}" -d "$control_db" -c "SET SESSION AUTHORIZATION df_e2e_user;" \
+        -c "SELECT df.start(df.wait_for_signal('b1-multidb-release') ~> 'INSERT INTO public._upgrade_multidb_log
+            SELECT ''control'', current_database()::text, current_user::text RETURNING database_name',
+            'b1-multidb-control');") || return 1
+    [[ "$control_id" =~ ^[0-9a-f]{8}$ ]] || return 1
+    run_sql_capture "DO \$\$ BEGIN
+        FOR attempt IN 1..200 LOOP
+            IF EXISTS (SELECT 1 FROM duroxide.history h JOIN duroxide.instances i
+                ON i.instance_id = h.instance_id AND i.current_execution_id = h.execution_id
+                WHERE h.instance_id = '${control_id}' AND h.event_data::jsonb->>'type' = 'ExternalSubscribed'
+                    AND h.event_data::jsonb->>'name' = 'b1-multidb-release')
+                AND EXISTS (SELECT 1 FROM duroxide.get_instance_info('${control_id}') WHERE status = 'Running') THEN
+                RETURN;
+            END IF;
+            PERFORM pg_sleep(0.01);
+        END LOOP;
+        RAISE EXCEPTION 'Legacy control root did not enter its signal wait';
+    END \$\$;" >/dev/null || return 1
+    satellite_id=$("${sql_client[@]}" -d "$satellite_db" -c "SET SESSION AUTHORIZATION df_e2e_user;" \
+        -c "SELECT df.start('WITH written AS (INSERT INTO public._upgrade_multidb_log
+            SELECT ''satellite'', current_database()::text, current_user::text RETURNING database_name)
+            SELECT database_name FROM written', 'b1-multidb-satellite');") || return 1
+    [[ "$satellite_id" =~ ^[0-9a-f]{8}$ ]] || return 1
+
+    PG_DB="$satellite_db" assert_sql_equals_ignoring_warnings \
+        "SELECT df.wait_for_completion('${satellite_id}', 5);" "completed" || return 1
+    assert_sql_equals "SELECT df.status('${control_id}') = 'running'
+        AND EXISTS (SELECT 1 FROM duroxide.get_instance_info('${control_id}') WHERE status = 'Running');" "t" || return 1
+    run_sql_capture "SELECT df.signal('${control_id}', 'b1-multidb-release');" >/dev/null || return 1
+    assert_sql_equals_ignoring_warnings \
+        "SELECT df.wait_for_completion('${control_id}', 5);" "completed" || return 1
+    assert_sql_equals "SELECT count(*) = 1 AND bool_and(marker = 'control'
+        AND database_name = current_database() AND role_name = 'df_e2e_user')
+        FROM public._upgrade_multidb_log;" "t" || return 1
+    PG_DB="$satellite_db" assert_sql_equals "SELECT count(*) = 1 AND bool_and(marker = 'satellite'
+        AND database_name = current_database() AND role_name = 'df_e2e_user')
+        FROM public._upgrade_multidb_log;" "t" || return 1
+    assert_sql_equals "SELECT EXISTS (SELECT 1 FROM df.instance_info('${control_id}') WHERE status = 'completed')
+        AND EXISTS (SELECT 1 FROM df.instances WHERE id = '${control_id}'
+            AND database IS NULL AND submitted_by = 'df_e2e_user'::regrole)
+        AND NOT EXISTS (SELECT 1 FROM df.instances WHERE label = 'b1-multidb-satellite');" "t" || return 1
+    PG_DB="$satellite_db" assert_sql_equals "SELECT
+        EXISTS (SELECT 1 FROM df.instance_info('${satellite_id}') WHERE status = 'completed')
+        AND EXISTS (SELECT 1 FROM df.instances WHERE id = '${satellite_id}'
+            AND database IS NULL AND submitted_by = 'df_e2e_user'::regrole)
+        AND NOT EXISTS (SELECT 1 FROM df.instances WHERE label = 'b1-multidb-control')
+        AND to_regnamespace('duroxide') IS NULL AND to_regnamespace('_duroxide') IS NULL;" "t" || return 1
+    satellite_engine_id=$(PG_DB="$satellite_db" run_sql_capture "SELECT 'pgdf-' ||
+        (SELECT oid::text FROM pg_database WHERE datname = current_database()) || '-' ||
+        replace(id::text, '-', '') || '-${satellite_id}' FROM df._installation WHERE singleton;") || return 1
+    [[ "$satellite_engine_id" =~ ^pgdf-[0-9]+-[0-9a-f]{32}-${satellite_id}$ ]] || return 1
+    # df.wait_for_completion() observes df.instances before the provider commits
+    # its terminal orchestration state.
+    "${sql_client[@]}" -d "$control_db" -c "DO \$\$
+        DECLARE
+            control_status TEXT;
+            satellite_status TEXT;
+            deadline TIMESTAMPTZ := clock_timestamp() + interval '5 seconds';
+        BEGIN
+            LOOP
+                SELECT status INTO control_status FROM duroxide.get_instance_info('${control_id}');
+                SELECT status INTO satellite_status FROM duroxide.get_instance_info('${satellite_engine_id}');
+                IF control_status = 'Completed' AND satellite_status = 'Completed' THEN
+                    RETURN;
+                END IF;
+                EXIT WHEN clock_timestamp() >= deadline;
+                PERFORM pg_sleep(0.01);
+            END LOOP;
+            RAISE EXCEPTION 'Timed out waiting for provider completion: control % (status %), satellite % (status %)',
+                '${control_id}', coalesce(control_status, 'missing'),
+                '${satellite_engine_id}', coalesce(satellite_status, 'missing');
+        END \$\$;" || return 1
+    assert_sql_equals "SELECT extversion FROM pg_extension WHERE extname = 'pg_durable';" "$B1_VERSION" || return 1
+    case "$B1_VERSION" in
+        0.2.[2-8])
+            assert_sql_equals "SELECT to_regclass('df._installation') IS NULL;" "t" || return 1
+            ;;
+    esac
+)
 
 # Run B1 tests against each previous version's schema
 if [ ${#ALL_PREV_VERSIONS[@]} -eq 0 ]; then
@@ -909,9 +1182,14 @@ else
         run_test "B1 [v${B1_VERSION}]: df.version()" test_b1_version
         run_test "B1 [v${B1_VERSION}]: df.sql() construction" test_b1_dsl_construction
         run_test "B1 [v${B1_VERSION}]: df.loop(body, condition)" test_b1_conditional_loop
+        run_test "B1 [v${B1_VERSION}]: df.http() construction" test_b1_http_construction
+        if ! version_ge "$B1_VERSION" "0.2.9"; then
+            run_test "B1 [v${B1_VERSION}]: new HTTP options helper remains absent" test_b1_http_options_absent
+        fi
         run_test "B1 [v${B1_VERSION}]: DSL chain (~>)" test_b1_dsl_chain
         run_test "B1 [v${B1_VERSION}]: conditional operators (?>/!>)" test_b1_conditional_operators
         run_test "B1 [v${B1_VERSION}]: df.start()/wait_for_completion()" test_b1_start_and_complete
+        run_test "B1 [v${B1_VERSION}]: df.start() admission limits" test_b1_start_limits
         run_test "B1 [v${B1_VERSION}]: df.status() on real instance" test_b1_status_instance
         run_test "B1 [v${B1_VERSION}]: df.result()" test_b1_result
         run_test "B1 [v${B1_VERSION}]: df.list_instances()" test_b1_list_instances
@@ -919,6 +1197,7 @@ else
         run_test "B1 [v${B1_VERSION}]: df.status() on nonexistent" test_b1_status_nonexistent
         run_test "B1 [v${B1_VERSION}]: df.unsetvar()" test_b1_unsetvar
         run_test "B1 [v${B1_VERSION}]: df.clearvars()" test_b1_clearvars
+        run_test "B1 [v${B1_VERSION}]: Current satellite + legacy control overlap" test_b1_mixed_version_multidb
     done
 fi
 
@@ -1030,6 +1309,134 @@ test_b2_grant_usage_after_upgrade() {
     run_sql_capture "DROP OWNED BY ${probe_role}; DROP ROLE IF EXISTS ${probe_role};" >/dev/null 2>&1 || true
 }
 
+test_b2_http_api_after_upgrade() {
+    create_extension_at_version "$PREV_VERSION"
+
+    local output
+    output=$(run_sql_capture "
+        CREATE ROLE durable_b2_http_probe;
+        GRANT EXECUTE ON FUNCTION df.http(text,text,text,jsonb,integer),
+            df.http_multipart(text,text,jsonb,jsonb,integer)
+            TO durable_b2_http_probe WITH GRANT OPTION;
+
+        CREATE TEMP TABLE http_api_before AS
+            SELECT oid, proacl FROM pg_proc
+            WHERE oid IN (
+                'df.http(text,text,text,jsonb,integer)'::regprocedure,
+                'df.http_multipart(text,text,jsonb,jsonb,integer)'::regprocedure
+            );
+        CREATE TEMP VIEW http_calls_before AS
+            SELECT df.http('https://api.github.com/') AS http_node,
+                df.http_multipart('https://api.github.com/',
+                    parts => '[{\"name\":\"field\",\"data_b64\":\"aGk=\"}]'::jsonb) AS multipart_node;
+
+        ALTER EXTENSION pg_durable UPDATE TO '${CURRENT_VERSION}';
+
+        DO \$verify\$
+        BEGIN
+            IF (SELECT count(*) FROM http_api_before) <> 2 OR EXISTS (
+                SELECT 1 FROM http_api_before AS previous
+                LEFT JOIN pg_proc AS current ON current.oid = previous.oid
+                WHERE current.oid IS NULL OR current.proacl IS DISTINCT FROM previous.proacl
+            ) THEN
+                RAISE EXCEPTION 'HTTP function OIDs or ACLs changed during upgrade';
+            END IF;
+            IF NOT EXISTS (
+                SELECT 1 FROM http_calls_before
+                WHERE http_node::jsonb->>'node_type' = 'HTTP'
+                  AND multipart_node::jsonb->>'node_type' = 'HTTP_MULTIPART'
+                  AND df.with_http_options(http_node, '{}'::jsonb) = http_node
+                  AND df.with_http_options(multipart_node, NULL) = multipart_node
+            ) THEN
+                RAISE EXCEPTION 'Legacy HTTP calls or the additive helper failed after upgrade';
+            END IF;
+        END
+        \$verify\$;
+
+        DO \$verify\$
+        DECLARE
+            signature text;
+        BEGIN
+            IF pg_catalog.pg_typeof(df.endpoint('missing_server', '/')) <> 'df.http_endpoint'::regtype THEN
+                RAISE EXCEPTION 'Endpoint type was not installed';
+            END IF;
+            FOREACH signature IN ARRAY ARRAY[
+                'df.http(df.http_endpoint,text,text,jsonb,integer)',
+                'df.http_multipart(df.http_endpoint,text,jsonb,jsonb,integer)'
+            ] LOOP
+                IF pg_catalog.has_function_privilege('durable_b2_http_probe', signature, 'EXECUTE') THEN
+                    RAISE EXCEPTION 'Upgrade implicitly granted endpoint HTTP';
+                END IF;
+            END LOOP;
+        END
+        \$verify\$;
+        SELECT df.grant_usage('durable_b2_http_probe', include_http => true);
+        SET ROLE durable_b2_http_probe;
+        SELECT df.http(df.endpoint('missing_server', '/'), 'GET');
+        SELECT df.http_multipart(df.endpoint('missing_server', '/'), parts => '[{\"name\":\"field\",\"data_b64\":\"aGk=\"}]');
+        RESET ROLE;
+        SELECT df.revoke_usage('durable_b2_http_probe');
+        DO \$verify\$
+        DECLARE
+            signature text;
+        BEGIN
+            FOREACH signature IN ARRAY ARRAY[
+                'df.http(text,text,text,jsonb,integer)',
+                'df.http(df.http_endpoint,text,text,jsonb,integer)',
+                'df.http_multipart(text,text,jsonb,jsonb,integer)',
+                'df.http_multipart(df.http_endpoint,text,jsonb,jsonb,integer)'
+            ] LOOP
+                IF pg_catalog.has_function_privilege('durable_b2_http_probe', signature, 'EXECUTE') THEN
+                    RAISE EXCEPTION 'HTTP permission remains after revoke_usage: %', signature;
+                END IF;
+            END LOOP;
+        END
+        \$verify\$;
+
+        DROP OWNED BY durable_b2_http_probe;
+        DROP ROLE durable_b2_http_probe;
+    ") || { echo "$output"; return 1; }
+}
+
+test_b2_endpoint_catalog_after_upgrade() {
+    run_sql_capture "CREATE ROLE durable_b2_endpoint_probe LOGIN;
+        SELECT df.grant_usage('durable_b2_endpoint_probe');" >/dev/null || return 1
+    assert_sql_equals "SELECT pg_catalog.has_foreign_data_wrapper_privilege('durable_b2_endpoint_probe', 'pg_durable_fdw', 'USAGE');" "f" || return 1
+    run_sql_capture "GRANT USAGE ON FOREIGN DATA WRAPPER pg_durable_fdw TO durable_b2_endpoint_probe;
+        SET ROLE durable_b2_endpoint_probe;
+        CREATE SERVER durable_b2_endpoint FOREIGN DATA WRAPPER pg_durable_fdw
+            OPTIONS (base_url 'https://api.github.com', auth_scheme 'bearer');
+        CREATE USER MAPPING FOR CURRENT_USER SERVER durable_b2_endpoint OPTIONS (token 'UPGRADE_SENTINEL');
+        ALTER USER MAPPING FOR CURRENT_USER SERVER durable_b2_endpoint OPTIONS (SET token 'ROTATED_SENTINEL');" >/dev/null || return 1
+    assert_sql_equals "SELECT fdwhandler = 0 AND fdwvalidator = pg_catalog.to_regprocedure('df.endpoint_option_validator(text[],oid)')::oid FROM pg_catalog.pg_foreign_data_wrapper WHERE fdwname = 'pg_durable_fdw';" "t" || return 1
+    assert_sql_equals "SELECT umoptions = ARRAY['token=ROTATED_SENTINEL'] FROM pg_catalog.pg_user_mappings WHERE srvname = 'durable_b2_endpoint';" "t" || return 1
+    run_sql_capture "ALTER USER MAPPING FOR durable_b2_endpoint_probe SERVER durable_b2_endpoint OPTIONS (ADD \"secret.key\" 'NAMED_SENTINEL', ADD \"secret.other\" 'UNCHANGED');
+        ALTER USER MAPPING FOR durable_b2_endpoint_probe SERVER durable_b2_endpoint OPTIONS (SET \"secret.key\" 'ROTATED_NAMED_SENTINEL');" >/dev/null || return 1
+    assert_sql_equals "SELECT umoptions @> ARRAY['token=ROTATED_SENTINEL', 'secret.key=ROTATED_NAMED_SENTINEL', 'secret.other=UNCHANGED'] FROM pg_catalog.pg_user_mappings WHERE srvname = 'durable_b2_endpoint';" "t" || return 1
+    run_sql_capture "ALTER USER MAPPING FOR durable_b2_endpoint_probe SERVER durable_b2_endpoint OPTIONS (DROP \"secret.other\");" >/dev/null || return 1
+    assert_sql_equals "SELECT umoptions @> ARRAY['token=ROTATED_SENTINEL', 'secret.key=ROTATED_NAMED_SENTINEL'] AND NOT (umoptions @> ARRAY['secret.other=UNCHANGED']) FROM pg_catalog.pg_user_mappings WHERE srvname = 'durable_b2_endpoint';" "t" || return 1
+    run_sql_capture "SET ROLE durable_b2_endpoint_probe;
+        CREATE SERVER durable_b2_secrets FOREIGN DATA WRAPPER pg_durable_fdw OPTIONS (auth_scheme 'none');
+        CREATE USER MAPPING FOR CURRENT_USER SERVER durable_b2_secrets OPTIONS (\"secret.key\" 'NAME_ONLY_SENTINEL');
+        ALTER SERVER durable_b2_endpoint OPTIONS (SET auth_scheme 'none', DROP base_url);" >/dev/null || return 1
+    assert_sql_equals "SELECT count(*) = 2 FROM pg_catalog.pg_foreign_server WHERE srvname IN ('durable_b2_secrets', 'durable_b2_endpoint') AND srvoptions = ARRAY['auth_scheme=none'];" "t" || return 1
+    assert_sql_equals "SELECT umoptions = ARRAY['secret.key=NAME_ONLY_SENTINEL'] FROM pg_catalog.pg_user_mappings WHERE srvname = 'durable_b2_secrets';" "t" || return 1
+    assert_sql_equals "SELECT df.secret('durable_b2_endpoint', 'key') = jsonb_build_object('server', 'durable_b2_endpoint', 'key', 'key');" "t" || return 1
+    assert_sql_equals "SELECT ((df.with_http_options(
+        df.http('https://api.github.com/', 'POST'),
+        jsonb_build_object('secret_bindings', jsonb_build_object('form', jsonb_build_object('password', df.secret('durable_b2_endpoint', 'key'))),
+            'form_fields', jsonb_build_object('ordinary', 'literal'))
+        )::jsonb->>'query')::jsonb->'secret_bindings'->'form'->'password'->>'key') = 'key';" "t" || return 1
+    run_sql_capture "DROP SERVER durable_b2_endpoint, durable_b2_secrets CASCADE;
+        DROP OWNED BY durable_b2_endpoint_probe;
+        DROP ROLE durable_b2_endpoint_probe;" >/dev/null
+}
+
+test_previous_binary_lifecycle() {
+    python3 "$SCRIPT_DIR/upgrade_lifecycle.py" --pg-config "$PG_CONFIG" \
+        --previous-version "$PREV_VERSION"
+}
+
 if [ "$HAS_COMPAT_PREV" = true ]; then
     run_test "B2: Pre-upgrade data survives ALTER EXTENSION UPDATE" test_b2_data_survives_upgrade
     run_test "B2: Pre-upgrade instance remains queryable" test_b2_pre_upgrade_instance_after_upgrade
@@ -1037,6 +1444,9 @@ if [ "$HAS_COMPAT_PREV" = true ]; then
     run_test "B2: Loop dependency and unified API survive upgrade" test_b2_loop_dependency_survives_upgrade
     run_test "B2: New data and execution after upgrade" test_b2_new_data_after_upgrade
     run_test "B2: df.grant_usage() works and df.debug_connection() is gone after upgrade" test_b2_grant_usage_after_upgrade
+    run_test "B2: HTTP OIDs, grants and dependent views survive upgrade" test_b2_http_api_after_upgrade
+    run_test "B2: Endpoint FDW, validator and delegated catalog DDL work after upgrade" test_b2_endpoint_catalog_after_upgrade
+    run_test "B1/B2: Real previous-binary instances survive both upgrade stages" test_previous_binary_lifecycle
 fi
 
 # ============================================================================

@@ -4,6 +4,113 @@ All notable changes to this project are documented in this file. The format is b
 
 Pre-1.0 note: while `pg_durable` is in major version `0`, minor releases may include breaking changes.
 
+## [Unreleased]
+
+### Security
+
+- **Start admission quotas (#139):** `df.max_concurrent_per_user` (default
+  `100`) and `df.max_instances_per_user` (default `10000`) limit active and
+  retained instances per submitting role and origin database. Both are
+  superuser-settable; `0` disables a quota and superuser identities are exempt.
+  Active accounting uses protected engine state, not caller-writable display
+  status. Cancellation frees active capacity after the engine processes it.
+  A protected ledger commits atomically with engine enqueue, so transaction
+  and savepoint rollbacks cannot bypass quotas. Rolled-back submissions remain
+  charged until the engine processes them and reconciliation removes their history.
+  Starts serialize per role until the submitting transaction ends and reject
+  over-quota work before insert/enqueue, including on older installed schemas.
+
+> **Upgrade:** These defaults apply after a binary-only upgrade. Existing
+> workflows whose SQL starts more workflows also encounter the quotas, and an
+> over-quota SQL step can fail its enclosing workflow. Completed and cancelled
+> instances still consume retained capacity. With the default 30-day retention,
+> a role holding 10,000 recent instances may remain blocked until history ages
+> out or an administrator changes policy; a reconciliation pass alone need not
+> free capacity. See [Instance Limits](USER_GUIDE.md#instance-limits).
+> Run `ALTER EXTENSION pg_durable UPDATE TO '0.2.10'` to add the owner-leading
+> index used by quota checks. The new binary still enforces quotas on older
+> schemas; without the update their local quota queries can scan other roles'
+> history.
+
+## [0.2.9] - 2026-10-07
+
+> **Upgrade:** Install/restart the new binary and wait for the control runtime
+> to become ready before creating satellites. Existing control schemas from
+> 0.2.2 onward remain supported; run `ALTER EXTENSION pg_durable UPDATE TO '0.2.9'`
+> to add the new SQL APIs. Reapply `df.grant_usage(role, include_http => true)`
+> to enable typed HTTP endpoints for existing HTTP users.
+> Installations previously built without HTTP support must set
+> `pg_durable.http_security = 'disabled'` before restarting to keep HTTP blocked.
+> See [upgrade guidance](docs/upgrade-testing.md#v028--v029).
+
+> **Known limitations:** DROP is not a cancellation or quiescence acknowledgment.
+> Already-admitted remote SQL and HTTP requests may finish after source removal;
+> the final admission check and send are not atomic with DROP. Runtime task
+> shutdown and confirmed PostgreSQL backend cancellation remain deferred.
+> See [deferred guarantees](docs/multi-database-installation.md#release-blockers).
+
+### Added
+
+- **Multi-database installations (#401):** satellites share one control runtime
+  while keeping local `df` APIs, metadata, grants, RLS, endpoints and credentials.
+  SQL defaults to the submitting database unless explicitly targeted and retains
+  autocommit. `pg_durable.max_origin_connections` bounds origin connections
+  (default `12`); idle satellites retain no connection pool.
+- **HTTP body policies (#397):** opt-in request and response byte caps,
+  `inline`/`metadata`/`discard`/`sink` response modes, and response-header selection
+  through `df.with_http_options`, for ordinary and multipart requests.
+  Response limits are enforced while reading, including after decompression.
+  Metadata, discard, and sink modes keep response bodies out of durable results
+  and 5xx error previews. Table sinks store raw bytes under the submitting role's
+  permissions in the origin database or the workflow's explicit database target;
+  applications own sink-row retention.
+- **HTTP endpoints and secrets (#383):** `df.endpoint(server, path)` and
+  `df.secret(server, key)` use origin-local foreign servers and per-user mappings
+  for endpoint authentication and explicit header/query/form secret bindings.
+  Existing TEXT destinations remain URLs. General body secret interpolation is
+  not supported. User mappings are plaintext and may appear in database dumps;
+  `DROP EXTENSION ... CASCADE` removes dependent servers and mappings.
+- **HTTP options helper (#380):** `df.with_http_options(fut, options)` configures
+  a single HTTP or multipart node without changing existing HTTP signatures.
+- **Configurable HTTP domains (#382):** `pg_durable.http_allowed_domains`
+  replaces the restricted-mode allow-list with exact hosts and `*.domain`
+  patterns. Defaults include Azure service subdomains and `api.github.com`;
+  an explicit empty list denies all domains. Changes require a restart.
+
+### Changed
+
+- **Independent-start scope (#401):** `transaction_mode => 'new'` launches in the
+  caller's database, with `max_new_transaction_starts` now enforced per database
+  rather than cluster-wide.
+- **Shared metrics (#401):** satellite `df.metrics()` exposes all-engine totals.
+  Granting `with_grant => true` includes this access and local delegation.
+- **HTTP startup policy (#402):** replaces the three HTTP Cargo features with
+  the superuser-only, restart-required `pg_durable.http_security` setting:
+  `disabled`, `restricted` (default), or development-only `unrestricted`.
+  Restricted-mode SSRF defenses and HTTP privileges remain in effect.
+  Invalid configuration prevents server startup rather than silently falling back.
+- **HTTP connection reuse (#379):** HTTP and multipart activities share one
+  process-wide client and connection pool, with timeouts applied per request.
+  Client-construction errors are cached until the background worker restarts;
+  ordinary request failures do not poison the shared client.
+- **Dependencies (#390, #406):** updates `uuid` to 1.26.1, `reqwest` to
+  0.13.5 and the direct `base64` dependency to 0.23.1. The pinned
+  `duroxide` 0.1.30 / `duroxide-pg` 0.1.34 pair is unchanged.
+
+### Security
+
+- **SQL name-resolution hardening (#418):** extension-owned runtime SQL
+  explicitly qualifies catalog objects, functions, types and operators to resist
+  shadowing through caller or database `search_path` settings. User-authored SQL
+  and its execution search path are unchanged; no schema migration is required.
+
+### Documentation
+
+- **PGXN documentation (#395):** publishes a compact landing page and indexes
+  user-facing guides instead of internal development documents.
+- **Upgrade compatibility (#407, #413):** documents the schema guarantees,
+  real previous-binary replay coverage, and remaining coverage gaps.
+
 ## [0.2.8] - 2026-09-11
 
 ### Added

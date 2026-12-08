@@ -4,14 +4,14 @@
 //! ExecuteMultipart activity - makes multipart/form-data HTTP requests.
 //!
 //! This is the file-upload / form-post counterpart to `execute_http`. It shares
-//! the same security model (privilege check, scheme validation, Azure
+//! the same security model (privilege check, scheme validation, domain
 //! allow-list, SSRF-safe DNS resolver, no redirects) and reuses
-//! `execute_http::build_client` so the two paths cannot drift on client
+//! `execute_http::http_client` so the two paths cannot drift on client
 //! configuration. The only differences are the body construction (a
 //! `reqwest::multipart::Form` built from base64-encoded parts) and the
 //! privilege target (`df.http_multipart` instead of `df.http`).
 //!
-//! Cargo features controlling outbound HTTP(S) are the same as for df.http —
+//! Startup settings controlling outbound HTTP(S) are the same as for df.http —
 //! see docs/http-security.md for the full security model.
 
 use base64::Engine as _;
@@ -19,38 +19,14 @@ use duroxide::ActivityContext;
 use std::sync::Arc;
 use std::time::Duration;
 
-use sqlx::PgPool;
+use tokio::sync::Semaphore;
 
-use crate::activities::execute_http::build_client;
-use crate::types::MultipartConfig;
+use crate::activities::execute_http::{check_http_privilege, http_client};
+use crate::ssrf::HttpPolicy;
+use crate::types::{HttpBodyOptions, MultipartConfig, MultipartPart};
 
 /// Activity name for registration and scheduling
 pub const NAME: &str = "pg_durable::activity::execute-multipart";
-
-/// Check that `submitted_by` holds EXECUTE privilege on `df.http_multipart()`.
-///
-/// Mirrors `execute_http::check_http_privilege` — closes the bypass path where
-/// a user crafts a raw Durofut JSON and passes it directly to `df.start()`,
-/// inserting an HTTP_MULTIPART node without going through the DSL guard.
-async fn check_multipart_privilege(pool: &PgPool, submitted_by: &str) -> Result<(), String> {
-    let has_priv: Option<bool> = sqlx::query_scalar(
-        "SELECT has_function_privilege($1::regrole, \
-             'df.http_multipart(text,text,jsonb,jsonb,integer)'::regprocedure, \
-             'EXECUTE')",
-    )
-    .bind(submitted_by)
-    .fetch_optional(pool)
-    .await
-    .map_err(|e| format!("HTTP privilege check failed for role '{submitted_by}': {e}"))?;
-
-    match has_priv {
-        Some(true) => Ok(()),
-        _ => Err(format!(
-            "Blocked: role '{submitted_by}' does not have EXECUTE privilege on df.http_multipart(). \
-             Grant EXECUTE ON FUNCTION df.http_multipart(text,text,jsonb,jsonb,integer) TO {submitted_by} to allow multipart HTTP requests."
-        )),
-    }
-}
 
 /// Decode a part's `data_b64` payload, tolerating ASCII whitespace.
 ///
@@ -76,10 +52,61 @@ fn decode_part_data(data_b64: &str) -> Result<Vec<u8>, base64::DecodeError> {
     }
 }
 
+fn build_multipart_request(
+    request: reqwest::RequestBuilder,
+    parts: &[MultipartPart],
+    options: &HttpBodyOptions,
+) -> Result<reqwest::Request, String> {
+    let (client, request) = request.build_split();
+    let mut request = request
+        .map_err(|error| format!("Failed to build multipart request: {}", error.without_url()))?;
+    if options.max_request_bytes.is_some() {
+        request
+            .headers_mut()
+            .remove(reqwest::header::CONTENT_LENGTH);
+    }
+    let mut form = reqwest::multipart::Form::new();
+    let mut total_bytes = 0u64;
+    for part in parts {
+        let bytes = decode_part_data(&part.data_b64)
+            .map_err(|error| format!("Invalid base64 in part '{}': {error}", part.name))?;
+        total_bytes = total_bytes
+            .checked_add(bytes.len() as u64)
+            .ok_or("HTTP request body length overflow")?;
+        options.check_request_bytes(total_bytes)?;
+        let mut req_part = reqwest::multipart::Part::bytes(bytes);
+        if let Some(content_type) = &part.content_type {
+            req_part = req_part.mime_str(content_type).map_err(|error| {
+                format!("Invalid content_type for part '{}': {error}", part.name)
+            })?;
+        }
+        if let Some(filename) = &part.filename {
+            req_part = req_part.file_name(filename.clone());
+        }
+        form = form.part(part.name.clone(), req_part);
+    }
+    let request = reqwest::RequestBuilder::from_parts(client, request)
+        .multipart(form)
+        .build()
+        .map_err(|error| format!("Failed to build multipart request: {}", error.without_url()))?;
+    if options.max_request_bytes.is_some() {
+        let length = request
+            .headers()
+            .get(reqwest::header::CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<u64>().ok())
+            .ok_or("Cannot enforce max_request_bytes: multipart body length is unknown")?;
+        options.check_request_bytes(length)?;
+    }
+    Ok(request)
+}
+
 /// Execute a multipart/form-data HTTP request and return the response as JSON
-pub async fn execute(
+pub(crate) async fn execute(
     ctx: ActivityContext,
-    pool: Arc<PgPool>,
+    route: &mut crate::origin::Route,
+    semaphore: Arc<Semaphore>,
+    policy: Arc<HttpPolicy>,
     config_json: String,
 ) -> Result<String, String> {
     let config: MultipartConfig = serde_json::from_str(&config_json)
@@ -97,39 +124,85 @@ pub async fn execute(
     // Validation chain — order is security-critical and mirrors execute_http:
     //   0. Privilege: submitted_by must hold EXECUTE on df.http_multipart().
     //   1. Scheme:    blocks file://, gopher://, etc.
-    //   2. Allowlist: blocks ALL bare IPs (public and private) + non-Azure
+    //   2. Allowlist: blocks ALL bare IPs (public and private) + unlisted
     //                 domains. Fails-closed on malformed URLs.
     //   3. DNS resolver (SsrfSafeResolver): catches DNS rebinding.
 
     // --- Privilege check (Layer 0) ---
-    check_multipart_privilege(&pool, audit_user)
-        .await
-        .inspect_err(|_| {
-            ctx.trace_info(format!(
-                "HTTP_MULTIPART BLOCKED (privilege) url={safe_url} submitted_by={audit_user}"
-            ));
-        })?;
+    check_http_privilege(
+        &route.pool,
+        audit_user,
+        config.endpoint.is_some(),
+        true,
+        route.origin.as_ref(),
+    )
+    .await
+    .inspect_err(|_| {
+        ctx.trace_info(format!(
+            "HTTP_MULTIPART BLOCKED (privilege) url={safe_url} submitted_by={audit_user}"
+        ));
+    })?;
 
-    let request_url = crate::ssrf::parse_request_url(&config.url).inspect_err(|_| {
+    config
+        .secret_options
+        .validate(false, &config.method, true, config.headers.as_ref())?;
+    config.body_options.validate()?;
+    ctx.trace_info("HTTP_MULTIPART authorization checked; preparing request");
+    let mut catalog = crate::endpoints::EndpointCatalog::new(
+        audit_user,
+        &semaphore,
+        route.database.as_deref(),
+        route.origin.as_ref(),
+    );
+    let mut prepared = crate::endpoints::prepare_request(
+        &mut catalog,
+        config.endpoint.as_deref(),
+        &config.url,
+        config.headers.as_ref(),
+    )
+    .await
+    .inspect_err(|_| {
         ctx.trace_info(format!(
             "HTTP_MULTIPART BLOCKED (malformed) url={safe_url} submitted_by={audit_user}"
         ));
     })?;
+    let request_url = &prepared.url;
+    let safe_url = if config.endpoint.is_some() {
+        crate::redact::redact_url(request_url.as_str())
+    } else {
+        safe_url
+    };
 
     // --- Scheme validation (always enforced) ---
-    crate::ssrf::validate_scheme(&request_url).inspect_err(|_| {
+    crate::ssrf::validate_scheme(request_url, policy.security).inspect_err(|_| {
         ctx.trace_info(format!(
             "HTTP_MULTIPART BLOCKED (scheme) url={safe_url} submitted_by={audit_user}"
         ));
     })?;
 
-    // --- Azure endpoint allow-list ---
-    crate::ssrf::validate_allowlist(&request_url).inspect_err(|_| {
+    // --- Endpoint allow-list ---
+    crate::ssrf::validate_allowlist(request_url, &policy).inspect_err(|_| {
         ctx.trace_info(format!(
             "HTTP_MULTIPART BLOCKED (allowlist) url={safe_url} submitted_by={audit_user}"
         ));
     })?;
 
+    let resolved = config
+        .secret_options
+        .resolve(&mut catalog, &mut prepared, config.headers.as_ref())
+        .await?;
+    catalog.close().await?;
+    let safe_url = if config
+        .secret_options
+        .secret_bindings
+        .as_ref()
+        .is_some_and(|bindings| !bindings.query.is_empty())
+    {
+        crate::redact::redact_url(prepared.url.as_str())
+    } else {
+        safe_url
+    };
+    let request_url = prepared.url;
     let start = std::time::Instant::now();
     ctx.trace_info(format!(
         "HTTP_MULTIPART {} {safe_url} ({} parts) submitted_by={audit_user}",
@@ -137,8 +210,9 @@ pub async fn execute(
         config.parts.len()
     ));
 
-    // Build client (shared SSRF-safe resolver + timeout) with execute_http.
-    let client = build_client(Duration::from_secs(config.timeout_seconds))?;
+    // Client shared with execute_http (same SSRF-safe resolver and pool); the
+    // per-node timeout is applied to the request.
+    let client = http_client(policy.security)?;
 
     // Build request based on method. Multipart only makes sense for
     // body-carrying methods; the DSL guard restricts to POST/PUT/PATCH and we
@@ -153,7 +227,8 @@ pub async fn execute(
                 config.method
             ))
         }
-    };
+    }
+    .timeout(Duration::from_secs(config.timeout_seconds));
 
     // Add headers — but NEVER Content-Type. reqwest sets
     // `multipart/form-data; boundary=...` itself when .multipart() is called; a
@@ -172,25 +247,23 @@ pub async fn execute(
         }
     }
 
-    // Build the multipart form from base64-encoded parts.
-    let mut form = reqwest::multipart::Form::new();
-    for part in &config.parts {
-        let bytes = decode_part_data(&part.data_b64)
-            .map_err(|e| format!("Invalid base64 in part '{}': {e}", part.name))?;
-        let mut req_part = reqwest::multipart::Part::bytes(bytes);
-        if let Some(ct) = &part.content_type {
-            req_part = req_part
-                .mime_str(ct)
-                .map_err(|e| format!("Invalid content_type for part '{}': {e}", part.name))?;
-        }
-        if let Some(filename) = &part.filename {
-            req_part = req_part.file_name(filename.clone());
-        }
-        form = form.part(part.name.clone(), req_part);
+    if let Some((name, value)) = prepared.credential_header {
+        request = request.header(name, value);
     }
+    request = request.headers(resolved.headers);
+
+    let request = build_multipart_request(request, &config.parts, &config.body_options)?;
 
     // Execute request
-    let response = request.multipart(form).send().await.map_err(|e| {
+    check_http_privilege(
+        &route.pool,
+        audit_user,
+        config.endpoint.is_some(),
+        true,
+        route.origin.as_ref(),
+    )
+    .await?;
+    let response = client.execute(request).await.map_err(|e| {
         let e = e.without_url();
         let err_string = e.to_string();
 
@@ -223,26 +296,36 @@ pub async fn execute(
     let status_code = status.as_u16();
 
     // Collect response headers
-    let response_headers = crate::activities::http_response::collect_headers(&response);
+    let response_headers =
+        crate::activities::http_response::collect_headers(&response, &config.body_options);
 
     // Text or base64 depending on Content-Type — see activities::http_response.
-    let response_body = crate::activities::http_response::read_body(response).await?;
+    let mut response_body =
+        crate::activities::http_response::read_body(response, &config.body_options).await?;
+
+    if !status.is_server_error() {
+        response_body
+            .store_in_sink(
+                &config.body_options,
+                audit_user,
+                config.database.as_deref(),
+                &semaphore,
+                Duration::from_secs(config.timeout_seconds),
+                route,
+            )
+            .await?;
+    }
 
     let duration_ms = start.elapsed().as_millis() as u64;
     let is_ok = status.is_success();
 
-    // Build response object — same envelope as execute_http.
-    let result = crate::activities::http_response::build_envelope(
-        status_code,
-        &response_body,
-        response_headers,
-        is_ok,
-        duration_ms,
-    );
-
     ctx.trace_info(format!(
         "HTTP_MULTIPART {} completed: status={}, ok={}, encoding={}, duration={}ms",
-        config.method, status_code, is_ok, response_body.encoding, duration_ms
+        config.method,
+        status_code,
+        is_ok,
+        response_body.encoding(),
+        duration_ms
     ));
 
     // Fail on 5xx server errors (transient, should retry)
@@ -256,12 +339,64 @@ pub async fn execute(
     }
 
     // Return response for all other cases (including 4xx)
-    Ok(result.to_string())
+    crate::activities::http_response::serialize_envelope(
+        status_code,
+        &response_body,
+        &response_headers,
+        is_ok,
+        duration_ms,
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn http_request_cap_includes_multipart_framing_and_ignores_spoofed_length() {
+        let client = reqwest::Client::new();
+        let parts = [MultipartPart {
+            name: "field".to_string(),
+            filename: Some("file.txt".to_string()),
+            content_type: Some("text/plain".to_string()),
+            data_b64: "YWJj".to_string(),
+        }];
+        let build = |limit| {
+            build_multipart_request(
+                client
+                    .post("https://example.com/")
+                    .header("Content-Length", "1"),
+                &parts,
+                &HttpBodyOptions {
+                    max_request_bytes: Some(limit),
+                    ..Default::default()
+                },
+            )
+        };
+        assert!(build(3).unwrap_err().contains("max_request_bytes"));
+        let mut request = build(4096).unwrap();
+        let length: u64 = request.headers()[reqwest::header::CONTENT_LENGTH]
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(length > 3);
+        assert_eq!(
+            request
+                .headers()
+                .get_all(reqwest::header::CONTENT_LENGTH)
+                .iter()
+                .count(),
+            1
+        );
+        let body = reqwest::Response::from(http::Response::new(request.body_mut().take().unwrap()))
+            .bytes()
+            .await
+            .unwrap();
+        assert_eq!(body.len() as u64, length);
+        assert!(build(length).is_ok());
+        assert!(build(length - 1).unwrap_err().contains("max_request_bytes"));
+    }
 
     /// Mirror of PostgreSQL's `encode(bytea, 'base64')`: RFC 2045 §6.8 line
     /// breaking at 76 characters.

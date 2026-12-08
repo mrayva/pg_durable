@@ -11,10 +11,11 @@
 #   --keep                    Leave PostgreSQL running after tests for investigation
 #   --clean                   Start with a fresh database cluster
 #   --verbose, -v             Show NOTICE messages and full test output
+#   --include-shapes          Also run fixed shape, semantic, and relation cases (Python 3)
 #   --pg-version VER          PostgreSQL major version to use (default: 17)
-#   --default-build-phases    Run all phases that share the standard build artifact
-#   --http-disabled           Run only the HTTP-disabled (no http Cargo feature) phase
-#   --http-allow-all          Run only the http-allow-all Cargo feature phase
+#   --default-build-phases    Run standard phases, excluding disabled/unrestricted HTTP
+#   --http-disabled           Run only the explicitly HTTP-disabled startup phase
+#   --http-allow-all          Run only the unrestricted HTTP startup phase
 #   --help, -h                Show this help
 #
 # Examples:
@@ -26,8 +27,12 @@
 #   ./scripts/test-e2e-local.sh --default-build-phases
 #   ./scripts/test-e2e-local.sh 00_requires_shared_preload
 #   ./scripts/test-e2e-local.sh 45_connection_limit_timeout
+#   ./scripts/test-e2e-local.sh http_allowed_domains
 #   ./scripts/test-e2e-local.sh --http-disabled 47_http_dsl_disabled
 #   ./scripts/test-e2e-local.sh --http-allow-all
+#   ./scripts/test-e2e-local.sh --include-shapes gen-
+#   ./scripts/test-e2e-local.sh --include-shapes sem-
+#   ./scripts/test-e2e-local.sh --include-shapes meta-
 # END_USAGE
 
 set -euo pipefail
@@ -35,10 +40,15 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 SQL_DIR="$PROJECT_DIR/tests/e2e/sql"
+MATRIX_RUNNER="$PROJECT_DIR/tests/e2e/shapes/runner.py"
+MATRIX_SQL_DIR=""
+
+. "$SCRIPT_DIR/pg-common.sh"
 
 KEEP_RUNNING=false
 CLEAN_START=false
 VERBOSE=false
+INCLUDE_SHAPES=false
 TEST_FILTER=""
 REPEAT_COUNT=1
 PG_VERSION="17"
@@ -46,7 +56,6 @@ EXPLICIT_PHASES=false
 SETUP_PLAYGROUND_APPLIED=false
 E2E_ROLE_ENSURED=false
 VERSION_SHOWN=false
-CURRENT_FEATURES=""  # tracks what Cargo features the installed .so was built with
 PHASE_LOG_MARK=0
 
 declare -a REQUESTED_PHASES=()
@@ -59,10 +68,14 @@ DEFAULT_BUILD_PHASES=(
     "host-guc"
     "superuser-guc-off"
     "connlimit-backpressure"
+    "force-drop"
     "connlimit-timeout"
     "new-start-limit"
     "connlimit-startup"
     "reconcile"
+    "maintenance-backlog"
+    "http-custom-domains"
+    "http-empty-domains"
 )
 
 ALL_PHASES=(
@@ -71,10 +84,14 @@ ALL_PHASES=(
     "host-guc"
     "superuser-guc-off"
     "connlimit-backpressure"
+    "force-drop"
     "connlimit-timeout"
     "new-start-limit"
     "connlimit-startup"
     "reconcile"
+    "maintenance-backlog"
+    "http-custom-domains"
+    "http-empty-domains"
     "http-disabled"
     "http-allow-all"
 )
@@ -93,7 +110,7 @@ CYAN='\033[0;36m'
 NC='\033[0m'
 
 print_usage() {
-    sed -n '/^# BEGIN_USAGE/,/^# END_USAGE/{ /^# BEGIN_USAGE/d; /^# END_USAGE/d; s/^# \{0,1\}//; p }' "$0"
+    sed -n '/^# BEGIN_USAGE/,/^# END_USAGE/{ /^# BEGIN_USAGE/d; /^# END_USAGE/d; s/^# \{0,1\}//; p; }' "$0"
 }
 
 contains_value() {
@@ -145,6 +162,9 @@ phase_label() {
         connlimit-backpressure)
             echo "connection limit backpressure"
             ;;
+        force-drop)
+            echo "force-drop execution fence"
+            ;;
         connlimit-timeout)
             echo "connection limit timeout"
             ;;
@@ -157,11 +177,17 @@ phase_label() {
         reconcile)
             echo "reconcile orphans"
             ;;
+        http-custom-domains)
+            echo "HTTP custom domain allowlist"
+            ;;
+        http-empty-domains)
+            echo "HTTP empty domain allowlist (deny all)"
+            ;;
         http-disabled)
-            echo "HTTP disabled (no http Cargo feature)"
+            echo "HTTP disabled (explicit startup policy)"
             ;;
         http-allow-all)
-            echo "HTTP allow-all (http-allow-all Cargo feature)"
+            echo "HTTP unrestricted startup policy"
             ;;
         *)
             echo "$1"
@@ -183,6 +209,9 @@ phase_for_test() {
         44_connection_limit_backpressure)
             echo "connlimit-backpressure"
             ;;
+        78_multi_database_force_drop|79_multi_database_remote_origin|82_multi_database_ddl_cycle|83_multi_database_same_oid|84_multi_database_metadata_fence|86_multi_database_untrusted_origin)
+            echo "force-drop"
+            ;;
         45_connection_limit_timeout)
             echo "connlimit-timeout"
             ;;
@@ -192,13 +221,22 @@ phase_for_test() {
         46_connection_limit_startup_validation)
             echo "connlimit-startup"
             ;;
-        54_reconcile_orphans)
+        54_reconcile_orphans|76_multi_database_reconcile|95_start_limits_rollback_cleanup|96_start_limits_failed_metadata_cleanup)
             echo "reconcile"
+            ;;
+        88_multi_database_maintenance_backlog)
+            echo "maintenance-backlog"
+            ;;
+        69_http_allowed_domains)
+            echo "http-custom-domains"
+            ;;
+        70_http_allowed_domains_empty)
+            echo "http-empty-domains"
             ;;
         47_http_dsl_disabled)
             echo "http-disabled"
             ;;
-        48_http_allow_all)
+        48_http_allow_all|80_multi_database_http_origin|85_multi_database_http_admission)
             echo "http-allow-all"
             ;;
         *)
@@ -219,6 +257,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --verbose|-v)
             VERBOSE=true
+            shift
+            ;;
+        --include-shapes)
+            INCLUDE_SHAPES=true
             shift
             ;;
         --pg-version)
@@ -271,6 +313,8 @@ if ! [[ "$REPEAT_COUNT" =~ ^[0-9]+$ ]] || [ "$REPEAT_COUNT" -lt 1 ]; then
     exit 1
 fi
 
+lock_local_postgres "$SCRIPT_DIR/test-e2e-local.sh"
+
 PG_PORT="$((28800 + PG_VERSION))"
 DATA_DIR="$PGRX_HOME/data-$PG_VERSION"
 LOG_FILE="$PGRX_HOME/$PG_VERSION.log"
@@ -306,6 +350,11 @@ stop_server() {
 }
 
 cleanup() {
+    if [ -n "$MATRIX_SQL_DIR" ]; then
+        rm -f -- "$MATRIX_SQL_DIR"/gen-*.sql "$MATRIX_SQL_DIR"/sem-*.sql "$MATRIX_SQL_DIR"/meta-*.sql
+        rmdir -- "$MATRIX_SQL_DIR"
+    fi
+
     if [ "$KEEP_RUNNING" = false ]; then
         stop_server
         return
@@ -316,6 +365,7 @@ cleanup() {
     echo "Connect: $PSQL -h localhost -p $PG_PORT -d $PG_DB"
     echo "Logs:    tail -f $LOG_FILE"
     echo "Stop:    ./scripts/pg-stop.sh"
+    warn_unreserved_postgres
 }
 
 trap cleanup EXIT
@@ -366,25 +416,73 @@ restart_server() {
     wait_for_server
 }
 
+assert_http_startup_rejected() (
+    parameter="$1"
+    invalid_value="$2"
+    # Scope the restoration trap to this probe, leaving the runner's EXIT trap intact.
+    config_backup=$(mktemp "$DATA_DIR/http-startup.XXXXXX") || exit 1
+    if ! cp "$CONF_FILE" "$config_backup"; then
+        rm -f -- "$config_backup"
+        exit 1
+    fi
+    startup_log="$config_backup.log"
+
+    restore_startup_config() {
+        result=$?
+        stop_server
+        if "$PG_CTL" status -D "$DATA_DIR" >/dev/null 2>&1; then
+            echo "TEST FAILED: could not stop PostgreSQL after the invalid-config probe"
+            result=1
+        fi
+        if ! cp "$config_backup" "$CONF_FILE"; then
+            echo "TEST FAILED: could not restore $CONF_FILE; backup retained at $config_backup"
+            exit 1
+        fi
+        rm -f -- "$config_backup" "$startup_log" || result=1
+        exit "$result"
+    }
+
+    trap restore_startup_config EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+
+    stop_server
+    if "$PG_CTL" status -D "$DATA_DIR" >/dev/null 2>&1; then
+        echo "TEST FAILED: PostgreSQL must be stopped before the invalid-config probe"
+        exit 1
+    fi
+
+    # The last assignment wins. This must reach preload validation rather
+    # than ALTER SYSTEM validation or a postgresql.conf syntax error.
+    printf "\n%s = '%s'\n" "$parameter" "$invalid_value" >> "$CONF_FILE" || exit 1
+
+    failed=false
+    if startup_output=$("$PG_CTL" -D "$DATA_DIR" -l "$startup_log" -w -t 15 start 2>&1); then
+        echo "TEST FAILED: PostgreSQL accepted an invalid startup value for $parameter"
+        failed=true
+    fi
+    if "$PG_CTL" status -D "$DATA_DIR" >/dev/null 2>&1; then
+        echo "TEST FAILED: PostgreSQL is still running after the invalid-config startup"
+        failed=true
+    fi
+    if ! grep -Eq "(ERROR|FATAL):[[:space:]]+invalid value for parameter \"${parameter//./[.]}\"" "$startup_log"; then
+        echo "TEST FAILED: startup did not report the expected $parameter error"
+        failed=true
+    fi
+
+    if [ "$failed" = true ] || [ "$VERBOSE" = true ]; then
+        printf '%s\n' "$startup_output"
+        if [ -f "$startup_log" ]; then
+            tail -40 "$startup_log"
+        fi
+    fi
+    [ "$failed" = false ]
+)
+
 build_extension() {
     echo "Building and installing extension..."
     cd "$PROJECT_DIR"
-    cargo pgrx install --pg-config="$PG_CONFIG" --features http-allow-test-domains >/dev/null 2>&1
-    CURRENT_FEATURES="http-allow-test-domains"
-}
-
-build_extension_no_http() {
-    echo "Building extension (no http features)..."
-    cd "$PROJECT_DIR"
     cargo pgrx install --pg-config="$PG_CONFIG" --no-default-features --features "pg${PG_VERSION}" >/dev/null 2>&1
-    CURRENT_FEATURES="none"
-}
-
-build_extension_http_allow_all() {
-    echo "Building extension (http-allow-all feature)..."
-    cd "$PROJECT_DIR"
-    cargo pgrx install --pg-config="$PG_CONFIG" --features http-allow-all >/dev/null 2>&1
-    CURRENT_FEATURES="http-allow-all"
 }
 
 show_version_once() {
@@ -477,6 +575,9 @@ configure_phase() {
     clear_connlimit_gucs
     remove_conf_key "log_connections"
     remove_conf_key "pg_durable.host"
+    remove_conf_key "pg_durable.http_allowed_domains"
+    remove_conf_key "pg_durable.http_security"
+    set_conf_line "pg_durable.http_allowed_domains" "'$PG_DURABLE_TEST_HTTP_DOMAINS'"
     # Match scripts/pg-common.sh so the shared pgrx cluster keeps a usable socket
     # directory for `make installcheck` after an E2E run.
     set_conf_line "unix_socket_directories" "'$PGRX_HOME'"
@@ -514,13 +615,17 @@ configure_phase() {
             set_conf_line "pg_durable.enable_superuser_instances" "on"
             set_conf_line "pg_durable.max_user_connections" "2"
             ;;
-        connlimit-timeout)
+        force-drop|connlimit-timeout)
             set_conf_line "shared_preload_libraries" "'pg_durable'"
             set_conf_line "pg_durable.worker_role" "'postgres'"
             set_conf_line "pg_durable.database" "'postgres'"
             set_conf_line "pg_durable.enable_superuser_instances" "on"
             set_conf_line "pg_durable.max_user_connections" "1"
-            set_conf_line "pg_durable.execution_acquire_timeout" "2"
+            if [ "$phase" = "connlimit-timeout" ]; then
+                set_conf_line "pg_durable.execution_acquire_timeout" "2"
+            else
+                set_conf_line "pg_durable.reconcile_interval" "0"
+            fi
             ;;
         new-start-limit)
             set_conf_line "shared_preload_libraries" "'pg_durable'"
@@ -537,7 +642,7 @@ configure_phase() {
             set_conf_line "pg_durable.enable_superuser_instances" "on"
             set_conf_line "pg_durable.max_duroxide_connections" "1"
             ;;
-        reconcile)
+        reconcile|maintenance-backlog)
             set_conf_line "shared_preload_libraries" "'pg_durable'"
             set_conf_line "pg_durable.worker_role" "'postgres'"
             set_conf_line "pg_durable.database" "'postgres'"
@@ -545,43 +650,46 @@ configure_phase() {
             # Short reconcile cadence and zero retention so a pass acts within the
             # test window instead of the conservative production defaults
             # (retention_days=0 makes an aged-out orphan eligible at once).
-            set_conf_line "pg_durable.reconcile_interval" "2"
-            set_conf_line "pg_durable.retention_days" "0"
+            if [ "$phase" = "maintenance-backlog" ]; then
+                set_conf_line "pg_durable.reconcile_interval" "60"
+                set_conf_line "pg_durable.retention_days" "30"
+            else
+                set_conf_line "pg_durable.reconcile_interval" "2"
+                set_conf_line "pg_durable.retention_days" "0"
+            fi
             ;;
-        http-disabled)
+        http-custom-domains|http-disabled)
             set_conf_line "shared_preload_libraries" "'pg_durable'"
             set_conf_line "pg_durable.worker_role" "'postgres'"
             set_conf_line "pg_durable.database" "'postgres'"
             set_conf_line "pg_durable.enable_superuser_instances" "on"
+            set_conf_line "pg_durable.http_allowed_domains" "'example.com'"
+            ;;
+        http-empty-domains|http-allow-all)
+            set_conf_line "shared_preload_libraries" "'pg_durable'"
+            set_conf_line "pg_durable.worker_role" "'postgres'"
+            set_conf_line "pg_durable.database" "'postgres'"
+            set_conf_line "pg_durable.enable_superuser_instances" "on"
+            set_conf_line "pg_durable.http_allowed_domains" "''"
+            if [ "$phase" = "http-allow-all" ]; then
+                set_conf_line "pg_durable.max_user_connections" "1"
+                set_conf_line "pg_durable.reconcile_interval" "0"
+            fi
+            ;;
+    esac
+
+    case "$phase" in
+        http-disabled)
+            set_conf_line "pg_durable.http_security" "'disabled'"
             ;;
         http-allow-all)
-            set_conf_line "shared_preload_libraries" "'pg_durable'"
-            set_conf_line "pg_durable.worker_role" "'postgres'"
-            set_conf_line "pg_durable.database" "'postgres'"
-            set_conf_line "pg_durable.enable_superuser_instances" "on"
+            set_conf_line "pg_durable.http_security" "'unrestricted'"
             ;;
     esac
 }
 
 prepare_phase() {
     local phase="$1"
-
-    # Phases that need a different Cargo feature build must rebuild before
-    # the server restarts so the new .so is already in place.
-    case "$phase" in
-        http-disabled)
-            build_extension_no_http
-            ;;
-        http-allow-all)
-            build_extension_http_allow_all
-            ;;
-        no-preload|standard|host-guc|superuser-guc-off|connlimit-backpressure|connlimit-timeout|connlimit-startup|reconcile)
-            # Rebuild if previous phase changed the Cargo features
-            if [ "$CURRENT_FEATURES" != "http-allow-test-domains" ]; then
-                build_extension
-            fi
-            ;;
-    esac
 
     configure_phase "$phase"
 
@@ -597,6 +705,12 @@ prepare_phase() {
     "$PSQL" -h localhost -p "$PG_PORT" -U "$PG_USER" -d "$PG_DB" \
         -c "DROP EXTENSION IF EXISTS pg_durable CASCADE; DROP SCHEMA IF EXISTS duroxide CASCADE;" \
         >/dev/null 2>&1 || true
+
+    if [ "$phase" = "http-custom-domains" ]; then
+        echo "Checking invalid HTTP startup setting rejection..."
+        assert_http_startup_rejected "pg_durable.http_allowed_domains" "example.com,https://api.github.com" || exit 1
+        assert_http_startup_rejected "pg_durable.http_security" "disable" || exit 1
+    fi
 
     if [ -f "$LOG_FILE" ]; then
         PHASE_LOG_MARK=$(wc -l < "$LOG_FILE")
@@ -625,7 +739,7 @@ prepare_phase() {
                 wait_for_worker_ready
             fi
             ;;
-        host-guc|connlimit-backpressure|connlimit-timeout)
+        host-guc|connlimit-backpressure|force-drop|connlimit-timeout)
             ensure_e2e_role
             wait_for_worker_ready
             ;;
@@ -645,10 +759,10 @@ prepare_phase() {
             ;;
         connlimit-startup)
             ;;
-        reconcile)
+        reconcile|maintenance-backlog)
             wait_for_worker_ready
             ;;
-        http-disabled|http-allow-all)
+        http-custom-domains|http-empty-domains|http-disabled|http-allow-all)
             ensure_e2e_role
             wait_for_worker_ready
             ;;
@@ -675,6 +789,22 @@ collect_matched_tests() {
 
         MATCHED_TESTS+=("$test_file")
     done
+
+    if [ "$INCLUDE_SHAPES" = true ]; then
+        MATRIX_SQL_DIR=$(mktemp -d "${TMPDIR:-/tmp}/pg-durable-matrix.XXXXXX")
+        python3 "$MATRIX_RUNNER" --out "$MATRIX_SQL_DIR"
+
+        for test_file in "$MATRIX_SQL_DIR"/*.sql; do
+            [ -f "$test_file" ] || continue
+            test_name=$(basename "$test_file" .sql)
+
+            if [ -n "$TEST_FILTER" ] && [[ "$test_name" != *"$TEST_FILTER"* ]]; then
+                continue
+            fi
+
+            MATCHED_TESTS+=("$test_file")
+        done
+    fi
 
     if [ "${#MATCHED_TESTS[@]}" -eq 0 ]; then
         echo "Error: no E2E tests matched the current selection"
@@ -785,12 +915,72 @@ assert_application_names_logged() {
     return 1
 }
 
+run_http_origin_test() (
+    local work_dir mock_pid attempt
+    local previous_ssl_cert_file="${SSL_CERT_FILE-}"
+    work_dir=$(mktemp -d)
+    openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=127.0.0.1 \
+        -addext 'subjectAltName=IP:127.0.0.1' \
+        -keyout "$work_dir/key.pem" -out "$work_dir/cert.pem" >"$work_dir/cert.log" 2>&1 || {
+        cat "$work_dir/cert.log"
+        rm -f -- "$work_dir/key.pem" "$work_dir/cert.pem" "$work_dir/cert.log"
+        rmdir -- "$work_dir"
+        return 1
+    }
+    python3 "$PROJECT_DIR/tests/e2e/http_origin_server.py" \
+        "$work_dir/port" "$work_dir/cert.pem" "$work_dir/key.pem" >"$work_dir/server.log" 2>&1 &
+    mock_pid=$!
+    cleanup_origin_mock() {
+        local result=$?
+        stop_server
+        kill "$mock_pid" 2>/dev/null || true
+        wait "$mock_pid" 2>/dev/null || true
+        rm -f -- "$work_dir/port" "$work_dir/server.log" "$work_dir/key.pem" "$work_dir/cert.pem" "$work_dir/cert.log" "$work_dir/requests.json" "$work_dir/requests.tmp"
+        rmdir -- "$work_dir"
+        if [ -n "$previous_ssl_cert_file" ]; then
+            export SSL_CERT_FILE="$previous_ssl_cert_file"
+        else
+            unset SSL_CERT_FILE
+        fi
+        restart_server
+        wait_for_worker_ready
+        exit "$result"
+    }
+    trap cleanup_origin_mock EXIT
+    for attempt in $(seq 1 100); do
+        if [ -s "$work_dir/port" ]; then
+            export PGDURABLE_TEST_HTTP_PORT
+            PGDURABLE_TEST_HTTP_PORT=$(cat "$work_dir/port")
+            export PGDURABLE_TEST_SERVER_LOG="$LOG_FILE"
+            export PGDURABLE_TEST_HTTP_COUNTS="$work_dir/requests.json"
+            export SSL_CERT_FILE="$work_dir/cert.pem"
+            restart_server
+            wait_for_worker_ready
+            run_test_file "$1"
+            return $?
+        fi
+        if ! kill -0 "$mock_pid" 2>/dev/null; then
+            cat "$work_dir/server.log"
+            echo "TEST FAILED: HTTP origin mock exited before readiness"
+            return 1
+        fi
+        sleep 0.05
+    done
+    echo "TEST FAILED: HTTP origin mock readiness timed out"
+    return 1
+)
+
 run_test_file() {
     local test_file="$1"
     local test_name
     local output
 
     test_name=$(basename "$test_file" .sql)
+
+    if [[ "$test_name" = "80_multi_database_http_origin" || "$test_name" = "85_multi_database_http_admission" ]] && [ -z "${PGDURABLE_TEST_HTTP_PORT:-}" ]; then
+        run_http_origin_test "$test_file"
+        return $?
+    fi
 
     printf "  %-45s ... " "$test_name"
 

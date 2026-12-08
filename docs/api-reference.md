@@ -287,9 +287,13 @@ df.wait_for_signal('approval', 3600)   -- 1 hour timeout
 
 Makes an HTTP request.
 
+In restricted mode, the destination must be permitted by
+[`pg_durable.http_allowed_domains`](#pg_durablehttp_allowed_domains).
+The same policy applies to `df.http_multipart()`.
+
 | Parameter | Type | Auto-wrap | Description |
 |-----------|------|-----------|-------------|
-| `url` | TEXT | ❌ Literal | Request URL (supports `$var` substitution) |
+| `url` | TEXT or `df.http_endpoint` | ❌ Literal | Request URL or `df.endpoint(...)` value (path supports workflow substitution) |
 | `method` | TEXT | ❌ Literal | HTTP method (default: POST) |
 | `body` | TEXT | ❌ Literal | Request body JSON (supports `$var`) |
 | `headers` | JSONB | ❌ Literal | Request headers |
@@ -316,6 +320,51 @@ bytes into a subsequent upload.
 
 ---
 
+### df.endpoint(server, path)
+
+Returns a `df.http_endpoint` composite value with `server TEXT` and `path TEXT`
+fields for `df.http` or `df.http_multipart`. Both arguments are required.
+Construction reads no endpoint catalogs or credentials. Pass the typed value
+directly to an HTTP constructor; TEXT arguments are URLs and are never interpreted
+as endpoint references. No implicit TEXT-to-endpoint conversion is installed.
+
+```sql
+df.http(df.endpoint('partner_api', '/v1/items'), 'GET')
+df.http_multipart(df.endpoint('partner_api', '/upload'),
+                  parts => '[{"name":"file","data_b64":"aGVsbG8="}]'::jsonb)
+```
+
+Manage HTTP access with `df.grant_usage(..., include_http => true)` and
+`df.revoke_usage(...)`; the helpers cover URL and endpoint requests together.
+
+The server name is fixed; the path supports existing workflow substitutions and
+is appended to the base URL's path prefix. Invalid path shapes, traversal, routing
+overrides and credential overrides fail explicitly. Resolution uses the submitting
+role in the control database where `pg_durable` is installed and re-checks server
+`USAGE` in addition to the corresponding HTTP function grant. The workflow's SQL
+target does not select the credential catalog. Each request resolves its endpoint
+and named bindings from one consistent catalog snapshot, using a shared
+user-connection slot that is released before HTTP I/O. See
+[Calling an Endpoint](../USER_GUIDE.md#calling-an-endpoint).
+
+### Endpoint Credential Catalog
+
+`pg_durable_fdw` stores endpoint configuration in native foreign servers and
+per-role credentials in user mappings. It has no handler and does not support
+foreign tables. `df.endpoint_option_validator(options text[], catalog oid)` is
+the FDW validator invoked by PostgreSQL on creation and alteration; it returns
+`void` or raises an error without echoing credential values.
+
+The server options are `base_url`, `auth_scheme`, and `header_name` (only for
+header authentication). `auth_scheme` is required; `base_url` may be omitted only
+with `auth_scheme 'none'` for named-secret storage. A supplied URL retains all
+validation requirements, and endpoint requests fail explicitly if it is absent.
+Mapping options are `token`, `header_value`,
+`query_string`, and individual `"secret.<key>"` values. Named credentials support
+native per-option `ADD`, `SET` and `DROP`. See
+[Endpoint Credential Catalog](../USER_GUIDE.md#endpoint-credential-catalog)
+for option combinations, grants, rotation and backup implications.
+
 ### df.http_multipart(url [, method, parts, headers, timeout])
 
 Makes an HTTP request with a `multipart/form-data` body. Requires the same
@@ -323,7 +372,7 @@ Makes an HTTP request with a `multipart/form-data` body. Requires the same
 
 | Parameter | Type | Auto-wrap | Description |
 |-----------|------|-----------|-------------|
-| `url` | TEXT | ❌ Literal | Request URL (supports `$var` substitution) |
+| `url` | TEXT or `df.http_endpoint` | ❌ Literal | Request URL or `df.endpoint(...)` value (path supports workflow substitution) |
 | `method` | TEXT | ❌ Literal | HTTP method (default: POST) |
 | `parts` | JSONB | ❌ Literal | Array of part objects (see below) |
 | `headers` | JSONB | ❌ Literal | Request headers |
@@ -367,7 +416,92 @@ Returns the same envelope as `df.http()`.
 
 ---
 
+### df.secret(server, key)
+
+Returns JSONB `{"server":"...","key":"..."}` without reading credentials.
+Both arguments are required, nonempty and cannot contain control characters.
+`key` selects `"secret.<key>"` in the submitting role's user mapping. Keys are
+case-sensitive and cannot contain `=`; values are opaque text, including empty
+strings. Endpoint-authentication options are not searched as a fallback.
+Only explicit binding slots interpret this descriptor; ordinary values never do.
+Header slots may add a literal `prefix`; unknown descriptor fields are rejected.
+
+```sql
+df.secret('partner_api', 'api_key')
+df.secret('partner_api', 'token') || '{"prefix":"Bearer "}'::jsonb
+```
+
+See [Explicit Secret Bindings](../USER_GUIDE.md#explicit-secret-bindings).
+
+### df.with_http_options(fut, options)
+
+**Added in 0.2.9.**
+
+HTTP-specific modifier entry point. Returns the JSON-encoded TEXT node for use in
+a workflow, not an HTTP response. Neither existing HTTP function changes signature.
+
+| Parameter | Type | Auto-wrap | Description |
+|-----------|------|-----------|-------------|
+| `fut` | TEXT | ❌ Literal | A single `HTTP` or `HTTP_MULTIPART` node, optionally named with `\|=>` |
+| `options` | JSONB | ❌ Literal | HTTP body policies and/or secret bindings; SQL `NULL` and `{}` are no-ops |
+
+```sql
+df.with_http_options(df.http('https://api.github.com/', 'GET'), '{}'::jsonb)
+  |=> 'response'
+```
+
+| Option | Accepted Values | Default |
+|--------|-----------------|---------|
+| `max_request_bytes` | Non-negative integer, including multipart framing and encoded form data | Unlimited |
+| `max_response_bytes` | Non-negative integer, enforced during reads after automatic decompression and before text/base64 encoding | Unlimited |
+| `response` | `inline`, `metadata`, `discard`, `sink` | `inline` |
+| `response_headers` | `all`, `safe`, or an array of header names; `[]` keeps none | `all` |
+| `into` | Literal schema-qualified destination table; required for `sink`, invalid with other modes | None |
+| `secret_bindings` | Object containing named `headers`, `query`, and `form` references | None |
+| `form_fields` | Object of literal form strings | None |
+
+The body-policy options accept JSON `null` to restore the default. To switch away
+from `sink`, also set `into` to `null`. A byte
+cap of zero accepts only empty bodies. Oversized bodies are rejected rather than
+truncated; response mode never switches automatically. `metadata` returns
+`{status, ok, bytes, sha256, headers, duration_ms}`; `discard` omits `sha256`.
+Neither includes `body` or `encoding`, stores the body elsewhere, or includes
+body previews in 5xx errors. `inline` preserves the existing response envelope.
+Header selection is independent of the mode and case-insensitive. See
+[Body Limits and Response Retention](../USER_GUIDE.md#body-limits-and-response-retention)
+for byte-counting semantics, the `safe` header list, and persistence limitations.
+
+`sink` stores raw response bytes in an existing, permanent table with
+`sink_key UUID PRIMARY KEY` and `body BYTEA NOT NULL`. It returns the metadata
+envelope plus `sink` (canonical table name), `sink_key` (UUID string), and
+`sink_database`, without `body` or `encoding`. The caller needs schema `USAGE`
+and table `INSERT` and `SELECT`, including RLS access to the inserted row. Storage
+uses the workflow's target database and commits before returning. Each attempt
+gets its own key; retention and cleanup of unreferenced rows are caller-managed.
+The storage phase has an additional `timeout_seconds` budget. See
+[Storing Responses in a Table](../USER_GUIDE.md#storing-responses-in-a-table).
+
+`secret_bindings` contains named `headers`, `query` and `form` reference maps.
+`form_fields` contains literal form strings. A supplied option replaces the entire
+previous option; omitted options remain intact. See [Explicit Secret Bindings](../USER_GUIDE.md#explicit-secret-bindings)
+for shapes, encoding and conflict rules. Unknown keys, non-object JSON values (including
+JSON `null`), malformed nodes, SQL nodes, and compound graphs raise an error.
+SQL `NULL` and `{}` return the original node text byte-for-byte, preserving its
+config and result name. Apply the helper to each HTTP node before combining nodes.
+It neither resolves secrets nor grants HTTP access; activity-time permission and
+network checks still apply. Existing installations must update the extension
+schema to 0.2.9 or later to use this helper, but not to keep using the original
+HTTP functions. Replacing the binary alone does not add the helper.
+
+---
+
 ## Control Functions
+
+Instance APIs use eight-character local IDs in the database where the workflow
+was started. Status, result, explain, signal, cancel, await, and listing operations
+authorize against local `df` metadata/RLS, while engine operations use the shared
+control store. Variables and HTTP grants are also origin-local. Satellite engine
+IDs are internally namespaced; callers continue to pass the short local ID.
 
 ### df.start(fut [, label] [, database] [, transaction_mode])
 
@@ -377,7 +511,7 @@ Starts a durable function.
 |-----------|------|-----------|-------------|
 | `fut` | TEXT | ✅ Auto-wrap | Root node of the function |
 | `label` | TEXT | ❌ Literal | (Optional) Human-readable label |
-| `database` | TEXT | ❌ Literal | (Optional) Target database on the cluster |
+| `database` | TEXT | ❌ Literal | (Optional) SQL target on the cluster; omitted/NULL defaults to the origin database where `df.start()` is called |
 | `transaction_mode` | TEXT | ❌ Literal | (Optional) `'caller'` (default) or `'new'` |
 
 ```sql
@@ -385,6 +519,20 @@ df.start('SELECT 1')                      -- auto-wrapped
 df.start(df.sleep(10) ~> 'SELECT 2')      -- explicit nodes
 df.start('SELECT 1', 'my-job')            -- with label
 ```
+
+All SQL nodes share the selected execution database; metadata and captured
+variables stay in the origin. The target does not need pg_durable unless the SQL
+uses its APIs. SQL executes as captured `current_user`, with that role's target
+database privileges. Install in `pg_durable.database` first and wait for control
+readiness before creating satellites; see
+[Multi-Database Support](../USER_GUIDE.md#multi-database-support).
+
+Non-superuser starts are subject to `df.max_concurrent_per_user` (default `100`)
+and `df.max_instances_per_user` (default `10000`) in their origin database.
+Rejection raises SQLSTATE `53400` with a tuning hint before any insert or enqueue.
+Concurrent starts by the same role wait until the earlier submitting transaction
+ends. See [Instance Limits](../USER_GUIDE.md#instance-limits) for quota scope,
+retention, transaction interactions, and configuration.
 
 #### transaction_mode
 
@@ -394,7 +542,8 @@ the durable function that gets started.
 - `'caller'` (default) — the start joins the caller's transaction, so a
   `ROLLBACK` discards the durable function along with everything else.
 - `'new'` — the start runs in its own transaction on a separate PostgreSQL
-  session, so it commits independently and **survives a rollback of the
+  session in the caller's database, regardless of the SQL target. It commits
+  independently and **survives a rollback of the
   caller's transaction**. This provides the same rollback-survival outcome as
   an Oracle autonomous transaction for asynchronously started work. It is not a
   synchronous autonomous routine: the returned ID confirms the launch, while
@@ -413,7 +562,8 @@ An unrecognised value raises an error rather than falling back to the default.
 > **Note:** under `'new'` the separate session sees only *committed* rows, so
 > the captured `df.vars` snapshot excludes variables set earlier in the caller's
 > open transaction. Each admitted call also opens an extra backend connection,
-> capped cluster-wide by `pg_durable.max_new_transaction_starts` (default `2`);
+> capped **per database** by advisory admission locks using
+> `pg_durable.max_new_transaction_starts` (default `2`);
 > extra callers wait up to `pg_durable.new_transaction_start_timeout` seconds
 > (default `5`) before failing without opening the loopback session. The inner
 > `df.start()` statement itself is still bounded by a 30 s
@@ -422,7 +572,8 @@ An unrecognised value raises an error rather than falling back to the default.
 > Avoid per-row triggers and other high-fan-out call sites unless you have
 > validated them against that admission cap, and make target operations
 > idempotent because a connection failure can make launch outcome uncertain. See
-> the Transaction Semantics section of `USER_GUIDE.md` for details.
+> [Transaction Semantics](../USER_GUIDE.md#transaction-semantics) for details.
+> Neither mode provides cross-database atomicity with the control store or SQL target.
 
 ---
 
@@ -580,8 +731,10 @@ Return columns:
   encodes sub-orchestration lineage: it starts with the root function instance id and
   appends a `::{parent_generation}::{branch_or_loop_node_id}` segment for each nested
   `JOIN`/`RACE` branch and each non-root `df.loop()` (which runs as its own child
-  sub-orchestration). Instance ids and node ids are 8-char hex and never contain `::`,
-  so the path is unambiguous. Supersession is evaluated **per scope**: a node is
+  sub-orchestration). Public instance IDs and node IDs remain 8-char hex. Satellite
+  execution stamps instead start with the engine root
+  `pgdf-<databaseOID>-<installationUUID>-<localID>`; that root contains no `::`,
+  so existing child composition and path parsing are unchanged. Supersession is evaluated **per scope**: a node is
   superseded when a newer generation exists for its own `instance_path`, or when any
   ancestor scope in its path has advanced to a newer generation. For a plain root-level
   loop this reduces to the second `::`-token being the loop generation.
@@ -617,7 +770,7 @@ ORDER BY node_id;
 
 ### df.setvar(name, value)
 
-Sets a workflow variable for the current user (before `df.start()`). Each user has their own variable namespace — variables set by one user are invisible to others.
+Sets a workflow variable for the current user in this origin database (before `df.start()`). Each user has their own local variable namespace; variables are not shared between installations.
 `df.setvar` is a setup helper, not a workflow node: do not use it inside `df.seq`, `df.join`, `df.race`, etc.
 
 | Parameter | Type | Auto-wrap | Description |
@@ -698,15 +851,20 @@ SELECT df.clearvars();
 
 ### df.grant_usage(role_name [, include_http] [, with_grant])
 
-Grants the privileges a role needs to use pg_durable. By default this grants general `df` usage but does not grant `EXECUTE` on `df.http()`. Pass `include_http => true` to opt a role into HTTP access. Pass `with_grant => true` to allow the role to delegate access to others.
+Grants the privileges a role needs in this database's pg_durable installation.
+By default, this grants general `df` usage but no HTTP or global metrics access.
+`include_http => true` enables `df.http()` and `df.http_multipart()` in this origin.
+`with_grant => true` delegates local administration and also grants `df.metrics()`,
+exposing aggregate totals across **every origin and user** in the shared engine,
+even when the grant is issued in a satellite.
 
 Authorization is enforced by PostgreSQL’s native mechanisms: EXECUTE on this function is revoked from PUBLIC (so only roles explicitly granted access can call it), and the inner GRANT statements run as the caller via SECURITY INVOKER, so the caller must hold the underlying privileges WITH GRANT OPTION.
 
 | Parameter | Type | Description |
 |-----------|------|-------------|
 | `role_name` | TEXT | The role to grant privileges to |
-| `include_http` | BOOLEAN | Optional, defaults to `false`; when `true`, also grants `EXECUTE` on `df.http(text, text, text, jsonb, integer)` |
-| `with_grant` | BOOLEAN | Optional, defaults to `false`; when `true`, grants all privileges WITH GRANT OPTION and retains EXECUTE on `df.grant_usage` / `df.revoke_usage` |
+| `include_http` | BOOLEAN | Optional, defaults to `false`; grants local `EXECUTE` on `df.http()` and `df.http_multipart()` |
+| `with_grant` | BOOLEAN | Optional, defaults to `false`; grants local privileges WITH GRANT OPTION, grant/revoke helper access, and shared-engine `df.metrics()` access |
 
 ```sql
 SELECT df.grant_usage('app_role');
@@ -726,11 +884,163 @@ Revokes all privileges previously granted by `df.grant_usage()`, including any `
 SELECT df.revoke_usage('app_role');
 ```
 
+### df.metrics()
+
+Returns shared-engine totals: `total_instances`, `running_instances`,
+`completed_instances`, `failed_instances`, `total_executions`, and `total_events`.
+These are not filtered by local RLS or origin database. `PUBLIC EXECUTE` is revoked;
+access requires a direct administrator grant or
+`df.grant_usage(..., with_grant => true)`. Ordinary usage grants omit this function.
+
 ---
 
 ## Server Configuration (GUCs)
 
 These settings are configured via `ALTER SYSTEM SET` or `postgresql.conf`. See each setting for reload or restart requirements.
+
+---
+
+### df.max_concurrent_per_user / df.max_instances_per_user
+
+Admission quotas for `df.start()`, per submitting role and origin database.
+
+| Property | Concurrent quota | Retained-instance quota |
+|----------|------------------|-------------------------|
+| Default | `100` | `10000` |
+| Counts | Queued instances and executions not terminal in the protected engine state | Retained submissions, including starts whose caller transaction or savepoint rolled back |
+| Range | `0` to `2147483647`; `0` disables | `0` to `2147483647`; `0` disables |
+| Context | `SUSET` | `SUSET` |
+
+Superuser submission identities are exempt. Administrators can change either
+setting at runtime, including per-role/database connection defaults.
+Cancellation frees active capacity after the engine processes the request;
+changing display status alone does not release it.
+Rollback removes the graph, not the protected submission charge. It remains
+active until the engine records failure and retained until reconciliation removes
+the engine record and accounting.
+`transaction_mode => 'new'` uses its separate session's defaults and does not
+inherit the caller's session `SET` overrides. See
+[Instance Limits](../USER_GUIDE.md#instance-limits) for tuning and admission waits.
+
+---
+
+### pg_durable.http_security
+
+Server-wide outbound HTTP policy for `df.http()` and `df.http_multipart()`.
+Available since v0.2.9; replaces the HTTP Cargo features.
+
+| Property | Value |
+|----------|-------|
+| Type | `enum`: `disabled`, `restricted`, `unrestricted` |
+| Default | `restricted` |
+| Context | `POSTMASTER` (requires a PostgreSQL restart, not just a reload) |
+| Visibility | Superusers and roles with `pg_read_all_settings` |
+
+```ini
+# postgresql.conf
+pg_durable.http_security = 'restricted'
+```
+
+`disabled` rejects all HTTP requests at construction and execution time.
+`restricted` requires HTTPS, enforces the domain allow-list and SSRF IP
+blocklist, and disables proxies. `unrestricted` permits plaintext HTTP and
+private destinations, bypasses the allow-list and IP blocklist, and allows
+system/environment proxies; use it only for local development. Both enabled
+modes enforce HTTP function privileges, TLS verification, and redirect blocking.
+
+Configure it through `postgresql.conf` or an authorized `ALTER SYSTEM SET`.
+Sessions, role/database defaults, and workflow inputs cannot override the
+policy. After restart, pending requests and retries use the new policy;
+recorded activity results replay unchanged.
+
+---
+
+### pg_durable.http_allowed_domains
+
+The complete destination allow-list for `df.http()` and `df.http_multipart()`
+in restricted mode. Available since v0.2.9.
+
+| Property | Value |
+|----------|-------|
+| Type | `string` |
+| Default | Azure subdomain patterns and `api.github.com`; no test domains |
+| Context | `POSTMASTER` (requires a PostgreSQL restart, not just a reload) |
+| Visibility | All users can read the active value |
+
+```ini
+# postgresql.conf
+pg_durable.http_security = 'restricted'
+pg_durable.http_allowed_domains = 'api.github.com, *.blob.core.windows.net'
+```
+
+Entries are comma-separated exact hostnames or `*.domain` patterns, with
+optional surrounding whitespace. A pattern permits subdomains at any depth,
+not the apex itself. Matching is case-insensitive and uses IDNA/Punycode
+normalization. Use UTF-8 internationalized names or ASCII/Punycode.
+
+An explicit value **replaces all defaults**, including test domains. An empty
+or whitespace-only value denies all domains in restricted mode. Malformed
+entries reject the whole setting; a malformed startup value prevents server
+startup. URLs, ports, IPs, CIDRs, percent escapes, trailing dots, standalone `*`,
+and empty entries within a nonempty list are not accepted.
+
+Session, role, and database settings cannot override this policy. An
+authorized `ALTER SYSTEM SET` can change the startup configuration, but
+PostgreSQL must restart before requests use it.
+
+The GUC does not override `pg_durable.http_security`: HTTP remains disabled in
+disabled mode, and unrestricted mode bypasses the list even when it is
+empty. Other HTTP safeguards are unchanged. See
+[HTTP security](http-security.md#5-layer-2-endpoint-allow-list) for the default
+domains and execution-time behavior.
+
+---
+### pg_durable.database
+
+Control database for the single runtime/provider store (default `postgres`,
+Postmaster context, restart required). Explicitly install pg_durable here before
+satellites. Satellite installs use SQLx with the worker credential to verify control
+readiness version `2` or later; extension version strings need not be identical.
+This setting is not the default SQL target for satellite starts; their origin is.
+
+### pg_durable.worker_role
+
+Connection role for worker management, origin routing, and provider operations
+(default `postgres`, a superuser; Postmaster context, restart required). A custom
+role needs `CONNECT` and required `df` metadata rights in each origin, plus
+access for origin-local HTTP privilege lookup. `BYPASSRLS` grants no database,
+schema, table, or function privileges by itself. SQL nodes still authenticate as
+the captured submitting role in the execution database.
+
+### pg_durable.max_origin_connections
+
+Shared budget for satellite metadata connections across activities and maintenance.
+
+| Property | Value |
+|----------|-------|
+| Type | `integer` |
+| Default | `12` |
+| Range | `2` to `1000` |
+| Context | `POSTMASTER` (restart required) |
+
+Each active route reserves one metadata connection slot. Identity validation and
+metadata access share a short transaction on that connection; no metadata relation
+lock is retained across arbitrary SQL/HTTP or resource waits. Routes close after
+use; there is no idle pool per database
+or database-name count ceiling. Maintenance shares the same budget. The control
+pool's `pg_durable.max_management_connections` limit is unchanged and separate.
+Origin admission waits up to 30 seconds. Metadata connections use a 1.5-second
+lock timeout and a 5-second statement timeout; these are not user SQL timeouts.
+No activity-long guard transaction disables server transaction/idle policies.
+See [Connection Limits](../USER_GUIDE.md#connection-limits) for total budgeting.
+
+### pg_durable.max_new_transaction_starts
+
+Maximum concurrent `transaction_mode => 'new'` loopback launches **per database**,
+enforced through advisory locks before connecting. Default `2`, range `1` to
+`1000`, Postmaster context (restart required). Launches connect to the caller's
+database, not the explicit SQL target. Excess callers wait up to
+`pg_durable.new_transaction_start_timeout` seconds (default `5`).
 
 ---
 

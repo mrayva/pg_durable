@@ -19,8 +19,8 @@ use duroxide::OrchestrationContext;
 use crate::activities;
 use crate::activities::load_function_graph::{TransactionAwareLoadInput, TransactionGraphProbe};
 use crate::types::{
-    evaluate_condition, string_map_to_json, substitute_all, substitute_all_raw, FunctionGraph,
-    FunctionInput, FunctionNode, LoopConfig, SystemVars,
+    evaluate_condition, string_map_to_json, substitute_all_raw, substitute_all_with_options,
+    FunctionGraph, FunctionInput, FunctionNode, LoopConfig, SqlQuotingVersion, SystemVars,
 };
 
 /// Orchestration name for ExecuteFunctionGraph
@@ -570,8 +570,10 @@ pub async fn execute(ctx: OrchestrationContext, input_json: String) -> Result<St
 
     match &function_result {
         Ok(result) => {
-            // Logs the final return value (may contain sensitive data; see USER_GUIDE.md#what-reaches-the-server-log).
-            ctx.trace_info(format!("Function completed with result: {result}"));
+            ctx.trace_info(format!(
+                "Function completed (result size: {} bytes)",
+                result.len()
+            ));
             finalize_instance_status(&ctx, &input.instance_id, "completed").await;
         }
         Err(err) => {
@@ -606,14 +608,14 @@ pub async fn execute_subtree(
     // branch roots).
     let fail = |ctx: &OrchestrationContext, e: String| {
         let stamp = format!("{}::{}", ctx.instance_id(), ctx.execution_id());
-        let status_input = serde_json::json!({
-            "node_id": input.node_id,
-            "instance_id": input.instance_id,
-            "status": "failed",
-            "result": e,
-            "execution_id": stamp,
-        });
-        (status_input.to_string(), e)
+        let status_input = serialize_node_status_input(
+            &input.node_id,
+            &input.instance_id,
+            "failed",
+            Some(&e),
+            &stamp,
+        );
+        (status_input, e)
     };
 
     ctx.trace_info(format!(
@@ -758,6 +760,35 @@ fn subtree_instance_id(ctx: &OrchestrationContext, child_root_node_id: &str) -> 
     )
 }
 
+fn serialize_node_status_input(
+    node_id: &str,
+    instance_id: &str,
+    status: &str,
+    result: Option<&str>,
+    execution_id: &str,
+) -> String {
+    // Preserve the recorded field order for byte-for-byte replay compatibility.
+    // Parent-loop stamps use a different order and must not use this serializer.
+    #[derive(serde::Serialize)]
+    struct NodeStatusInput<'a> {
+        node_id: &'a str,
+        instance_id: &'a str,
+        status: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        result: Option<&'a str>,
+        execution_id: &'a str,
+    }
+
+    serde_json::to_string(&NodeStatusInput {
+        node_id,
+        instance_id,
+        status,
+        result,
+        execution_id,
+    })
+    .expect("NodeStatusInput serialization cannot fail")
+}
+
 /// Recursively execute function nodes with vars support
 async fn execute_function_node_with_vars(
     ctx: &OrchestrationContext,
@@ -802,17 +833,15 @@ async fn execute_function_node_with_vars(
     let execution_stamp = format!("{}::{}", ctx.instance_id(), ctx.execution_id());
 
     // Mark node as running
-    let running_input = serde_json::json!({
-        "node_id": node_id,
-        "instance_id": graph.instance_id,
-        "status": "running",
-        "execution_id": execution_stamp,
-    });
+    let running_input = serialize_node_status_input(
+        node_id,
+        &graph.instance_id,
+        "running",
+        None,
+        &execution_stamp,
+    );
     let _ = ctx
-        .schedule_activity(
-            activities::update_node_status::NAME,
-            running_input.to_string(),
-        )
+        .schedule_activity(activities::update_node_status::NAME, running_input)
         .await;
 
     let execute_result = execute_node_inner(ctx, graph, node_id, node, results, exec_ctx).await;
@@ -827,18 +856,15 @@ async fn execute_function_node_with_vars(
         Err(NodeError::Break(value)) => ("completed", value.as_str()),
         Err(NodeError::Application(err)) | Err(NodeError::Failure(err)) => ("failed", err.as_str()),
     };
-    let status_input = serde_json::json!({
-        "node_id": node_id,
-        "instance_id": graph.instance_id,
-        "status": status,
-        "result": status_result,
-        "execution_id": execution_stamp,
-    });
+    let status_input = serialize_node_status_input(
+        node_id,
+        &graph.instance_id,
+        status,
+        Some(status_result),
+        &execution_stamp,
+    );
     let _ = ctx
-        .schedule_activity(
-            activities::update_node_status::NAME,
-            status_input.to_string(),
-        )
+        .schedule_activity(activities::update_node_status::NAME, status_input)
         .await;
 
     execute_result
@@ -860,7 +886,18 @@ async fn execute_node_inner(
     };
 
     match node.node_type.to_lowercase().as_str() {
-        "sql" => execute_sql_node(ctx, node, node_id, results, exec_ctx, &sys_vars).await,
+        "sql" => {
+            execute_sql_node(
+                ctx,
+                node,
+                node_id,
+                results,
+                exec_ctx,
+                &sys_vars,
+                graph.sql_quoting_version,
+            )
+            .await
+        }
         "then" => execute_then_node(ctx, graph, node, node_id, results, exec_ctx).await,
         "sleep" => execute_sleep_node(ctx, node, node_id).await,
         "wait_schedule" => execute_wait_schedule_node(ctx, node, node_id).await,
@@ -889,26 +926,35 @@ async fn execute_sql_node(
     results: &mut HashMap<String, String>,
     exec_ctx: &ExecutionContext,
     sys_vars: &SystemVars,
+    sql_quoting_version: SqlQuotingVersion,
 ) -> NodeResult {
     let query = node
         .query
         .as_ref()
         .ok_or_else(|| format!("SQL node {node_id} has no query"))?;
 
-    let final_query = substitute_all(query, results, &exec_ctx.vars, sys_vars)?;
+    let final_query = substitute_all_with_options(
+        query,
+        results,
+        &exec_ctx.vars,
+        sys_vars,
+        Some(sql_quoting_version),
+    )?;
     // The substituted text is not traced here: the execute_sql activity logs it
     // under pg_durable.log_workflow_sql, and an orchestration must not read a
     // GUC to decide what to emit.
     ctx.trace_info(format!("Executing SQL node {node_id}"));
 
-    let input = serde_json::json!({
-        "query": final_query,
-        "submitted_by": node.submitted_by,
-        "database": node.database,
-    });
+    let input = serde_json::to_string(&activities::execute_sql::ExecuteSqlInput {
+        query: final_query,
+        submitted_by: node.submitted_by.clone(),
+        database: node.database.clone(),
+        sql_quoting_version,
+    })
+    .map_err(|e| format!("Failed to serialize execute_sql input: {e}"))?;
 
     let result = ctx
-        .schedule_activity(activities::execute_sql::NAME, input.to_string())
+        .schedule_activity(activities::execute_sql::NAME, input)
         .await
         .map_err(NodeError::Application)?;
 
@@ -1962,8 +2008,14 @@ async fn execute_http_node(
         config["headers"] = serde_json::Value::Object(new_headers);
     }
 
+    crate::types::check_http_request_size(&config, false).map_err(NodeError::Application)?;
+
     // Inject audit context from the function node
-    config["submitted_by"] = serde_json::Value::String(node.submitted_by.clone());
+    crate::endpoints::set_execution_context(
+        &mut config,
+        &node.submitted_by,
+        node.database.as_deref(),
+    );
 
     let final_config = config.to_string();
     let url = config["url"].as_str().unwrap_or("?");
@@ -2067,8 +2119,14 @@ async fn execute_http_multipart_node(
         }
     }
 
+    crate::types::check_http_request_size(&config, false).map_err(NodeError::Application)?;
+
     // Inject audit context from the function node.
-    config["submitted_by"] = serde_json::Value::String(node.submitted_by.clone());
+    crate::endpoints::set_execution_context(
+        &mut config,
+        &node.submitted_by,
+        node.database.as_deref(),
+    );
 
     let final_config = config.to_string();
     let url = config["url"].as_str().unwrap_or("?");
@@ -2211,6 +2269,55 @@ mod tests {
         match result {
             Ok(v) => v,
             other => panic!("expected Ok, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn node_status_input_preserves_recorded_layout() {
+        assert_eq!(
+            serialize_node_status_input("node", "root", "running", None, "root::1"),
+            r#"{"node_id":"node","instance_id":"root","status":"running","execution_id":"root::1"}"#
+        );
+        assert_eq!(
+            serialize_node_status_input("node", "root", "completed", Some("null"), "root::1"),
+            r#"{"node_id":"node","instance_id":"root","status":"completed","result":"null","execution_id":"root::1"}"#
+        );
+    }
+
+    #[test]
+    fn node_status_input_matches_legacy_serialization() {
+        let node_id = "node\"\\\u{00e9}";
+        let instance_id = "root\u{1f4a5}";
+        let execution_id = "root::1::child::2";
+        let large_result = "x".repeat(1024 * 1024);
+        for result in [
+            "",
+            "plain text failure",
+            "\"\\/\n\r\t\u{0008}\u{000c}\u{0000}\u{001f}\u{007f}\u{2028}\u{2029}",
+            "\u{00e9}\u{1f4a5} $result.column {sys_instance_id}",
+            r#"{"body":"$result {sys_label}","values":[null,true,1.25]}"#,
+            large_result.as_str(),
+        ] {
+            for status in ["completed", "failed"] {
+                let legacy = serde_json::json!({
+                    "node_id": node_id,
+                    "instance_id": instance_id,
+                    "status": status,
+                    "result": result,
+                    "execution_id": execution_id,
+                })
+                .to_string();
+                assert_eq!(
+                    serialize_node_status_input(
+                        node_id,
+                        instance_id,
+                        status,
+                        Some(result),
+                        execution_id,
+                    ),
+                    legacy,
+                );
+            }
         }
     }
 
@@ -2373,11 +2480,12 @@ mod tests {
     }
 
     #[test]
-    fn subtree_input_is_byte_stable_across_result_insertion_order() {
-        let graph = FunctionGraph {
+    fn subtree_input_preserves_quoting_version_and_result_order() {
+        let mut graph = FunctionGraph {
             instance_id: "deadbeef".to_string(),
             root_node_id: "cafebabe".to_string(),
             nodes: std::collections::BTreeMap::new(),
+            sql_quoting_version: SqlQuotingVersion::Legacy,
         };
         let exec_ctx = ExecutionContext {
             vars: HashMap::new(),
@@ -2402,6 +2510,16 @@ mod tests {
 
         assert_eq!(first_input, expected);
         assert_eq!(second_input, expected);
+
+        graph.sql_quoting_version = SqlQuotingVersion::V1;
+        let current_input = build_subtree_input(&graph, "deadbeef", &first, &exec_ctx).unwrap();
+        assert_eq!(
+            current_input,
+            build_subtree_input(&graph, "deadbeef", &second, &exec_ctx).unwrap()
+        );
+        let subtree: SubtreeInput = serde_json::from_str(&current_input).unwrap();
+        let inherited: FunctionGraph = serde_json::from_str(&subtree.graph).unwrap();
+        assert_eq!(inherited.sql_quoting_version, SqlQuotingVersion::V1);
     }
 
     #[test]

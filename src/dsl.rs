@@ -5,13 +5,14 @@
 
 use cron::Schedule as CronSchedule;
 use pgrx::datum::DatumWithOid;
+use pgrx::pg_sys::panic::ErrorReport;
 use pgrx::prelude::*;
 use std::str::FromStr;
 
 use std::cell::RefCell;
 use std::time::{Duration, Instant};
 
-use crate::client::start_durable_function;
+use crate::client::reserve_submission_id;
 use crate::types::{
     flatten_graph, get_max_new_transaction_starts, get_new_transaction_start_timeout,
     mark_non_future_helper_call, short_id, validate_result_name, Durofut, FunctionInput,
@@ -101,7 +102,7 @@ fn installed_extension_version() -> String {
         drop(cached);
 
         let version = Spi::get_one::<String>(
-            "SELECT extversion FROM pg_catalog.pg_extension WHERE extname = 'pg_durable'",
+            "SELECT extversion FROM pg_catalog.pg_extension WHERE extname OPERATOR(pg_catalog.=) 'pg_durable'",
         )
         .ok()
         .flatten()
@@ -160,9 +161,10 @@ pub fn setvar(name: &str, value: &str) -> String {
 #[pg_extern(schema = "df")]
 pub fn getvar(name: &str) -> Option<String> {
     let sql = if owner_scoped_vars_enabled() {
-        "SELECT value FROM df.vars WHERE name = $1 AND owner = quote_ident(current_user)::regrole"
+        "SELECT value FROM df.vars WHERE name OPERATOR(pg_catalog.=) $1
+         AND owner OPERATOR(pg_catalog.=) pg_catalog.quote_ident(current_user)::pg_catalog.regrole"
     } else {
-        "SELECT value FROM df.vars WHERE name = $1"
+        "SELECT value FROM df.vars WHERE name OPERATOR(pg_catalog.=) $1"
     };
     Spi::get_one_with_args::<String>(sql, &[name.into()])
         .ok()
@@ -179,9 +181,10 @@ pub fn unsetvar(name: &str) -> String {
     }
 
     let sql = if owner_scoped_vars_enabled() {
-        "DELETE FROM df.vars WHERE name = $1 AND owner = quote_ident(current_user)::regrole"
+        "DELETE FROM df.vars WHERE name OPERATOR(pg_catalog.=) $1
+         AND owner OPERATOR(pg_catalog.=) pg_catalog.quote_ident(current_user)::pg_catalog.regrole"
     } else {
-        "DELETE FROM df.vars WHERE name = $1"
+        "DELETE FROM df.vars WHERE name OPERATOR(pg_catalog.=) $1"
     };
     if let Err(e) = Spi::run_with_args(sql, &[name.into()]) {
         pgrx::error!("Failed to unset variable: {:?}", e);
@@ -199,7 +202,7 @@ pub fn clearvars() -> String {
     }
 
     let sql = if owner_scoped_vars_enabled() {
-        "DELETE FROM df.vars WHERE owner = quote_ident(current_user)::regrole"
+        "DELETE FROM df.vars WHERE owner OPERATOR(pg_catalog.=) pg_catalog.quote_ident(current_user)::pg_catalog.regrole"
     } else {
         "DELETE FROM df.vars"
     };
@@ -487,6 +490,115 @@ pub fn race(a: &str, b: &str) -> String {
     .to_json()
 }
 
+fn validate_http_sink_name(config: &serde_json::Value) -> Result<(), String> {
+    let Some(table) = config.get("into").filter(|value| !value.is_null()) else {
+        return Ok(());
+    };
+    let table = table
+        .as_str()
+        .filter(|table| !table.trim().is_empty() && !table.contains('\0'))
+        .ok_or("HTTP response sink 'into' must name a schema-qualified table")?;
+    Spi::get_one_with_args::<String>(crate::types::HTTP_SINK_TABLE_NAME_SQL, &[table.into()])
+        .map_err(|error| format!("HTTP response sink table name validation failed: {error}"))?
+        .ok_or("HTTP response sink 'into' must be a schema-qualified table")?;
+    Ok(())
+}
+
+/// Applies HTTP options to a single HTTP or HTTP_MULTIPART node.
+#[pg_extern(schema = "df")]
+pub fn with_http_options(fut: &str, options: Option<pgrx::JsonB>) -> String {
+    use std::{collections::HashSet, sync::LazyLock};
+    static ALLOWED_KEYS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
+        let allowed = [
+            // Keep alphabetical to simplify merge conflicts
+            "form_fields",
+            "into",
+            "max_request_bytes",
+            "max_response_bytes",
+            "response",
+            "response_headers",
+            "secret_bindings",
+        ];
+        debug_assert!(allowed.is_sorted());
+        HashSet::from_iter(allowed)
+    });
+    let node = Durofut::try_from_json(fut).unwrap_or_else(|_| {
+        pgrx::error!("df.with_http_options(): expected an HTTP or HTTP_MULTIPART node")
+    });
+
+    if !matches!(node.node_type.as_str(), "HTTP" | "HTTP_MULTIPART")
+        || node.left_node.is_some()
+        || node.right_node.is_some()
+        || node.condition_node.is_some()
+        || !node.extra_nodes.is_empty()
+    {
+        pgrx::error!("df.with_http_options(): expected a single HTTP or HTTP_MULTIPART node");
+    }
+
+    let valid_config = match (node.node_type.as_str(), node.query.as_deref()) {
+        ("HTTP", Some(query)) => serde_json::from_str::<crate::types::HttpConfig>(query).is_ok(),
+        ("HTTP_MULTIPART", Some(query)) => {
+            serde_json::from_str::<crate::types::MultipartConfig>(query).is_ok()
+        }
+        _ => false,
+    };
+    if !valid_config {
+        pgrx::error!("df.with_http_options(): HTTP node config is malformed");
+    }
+
+    if let Some(options) = options {
+        let Some(map) = options.0.as_object() else {
+            pgrx::error!("df.with_http_options(): options must be a JSON object");
+        };
+        for key in map.keys() {
+            if !ALLOWED_KEYS.contains(key.as_str()) {
+                pgrx::error!("df.with_http_options(): unrecognised option '{key}'.");
+            }
+        }
+        if !map.is_empty() {
+            let mut config: serde_json::Value =
+                serde_json::from_str(node.query.as_deref().unwrap())
+                    .expect("Validated HTTP configuration");
+            for (key, value) in map {
+                if !matches!(key.as_str(), "secret_bindings" | "form_fields") {
+                    config[key] = value.clone();
+                }
+            }
+            let body_options: crate::types::HttpBodyOptions =
+                serde::Deserialize::deserialize(&config).unwrap_or_else(|error| {
+                    pgrx::error!("df.with_http_options(): invalid body options: {}", error)
+                });
+            body_options
+                .validate()
+                .unwrap_or_else(|error| pgrx::error!("df.with_http_options(): {}", error));
+            validate_http_sink_name(&config)
+                .unwrap_or_else(|error| pgrx::error!("df.with_http_options(): {}", error));
+            let mut configured: serde_json::Value =
+                serde_json::from_str(fut).expect("Validated HTTP node");
+            configured["query"] = serde_json::Value::String(config.to_string());
+            let configured = configured.to_string();
+            if !map.contains_key("secret_bindings") && !map.contains_key("form_fields") {
+                crate::types::check_http_request_size(&config, true)
+                    .unwrap_or_else(|error| pgrx::error!("df.with_http_options(): {}", error));
+                return configured;
+            }
+            let bindings = map
+                .get("secret_bindings")
+                .or_else(|| config.get("secret_bindings"))
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({}));
+            let form = map
+                .get("form_fields")
+                .or_else(|| config.get("form_fields"))
+                .cloned();
+            return crate::secrets::configure_bindings(&configured, bindings, form)
+                .unwrap_or_else(|error| pgrx::error!("df.with_http_options(): {}", error));
+        }
+    }
+
+    fut.to_string()
+}
+
 /// Creates an HTTP request node.
 /// Makes an HTTP request to the specified URL and returns the response.
 ///
@@ -509,13 +621,45 @@ pub fn http(
     headers: default!(Option<pgrx::JsonB>, "NULL"),
     timeout_seconds: default!(i32, "30"),
 ) -> String {
-    // Fail early when no http feature is compiled in — df.nodes can be inserted
+    http_node(url, method, body, headers, timeout_seconds, None)
+}
+
+#[pg_extern(name = "http", schema = "df", requires = ["create_endpoint_type"])]
+pub fn http_endpoint(
+    url: pgrx::composite_type!("df.http_endpoint"),
+    method: default!(&str, "'POST'"),
+    body: default!(Option<&str>, "NULL"),
+    headers: default!(Option<pgrx::JsonB>, "NULL"),
+    timeout_seconds: default!(i32, "30"),
+) -> String {
+    let endpoint = crate::endpoints::EndpointReference::from_tuple(url)
+        .unwrap_or_else(|error| pgrx::error!("{}", error));
+    http_node(
+        &endpoint.path,
+        method,
+        body,
+        headers,
+        timeout_seconds,
+        Some(&endpoint.server),
+    )
+}
+
+fn http_node(
+    url: &str,
+    method: &str,
+    body: Option<&str>,
+    headers: Option<pgrx::JsonB>,
+    timeout_seconds: i32,
+    endpoint: Option<&str>,
+) -> String {
+    // Fail early when HTTP is disabled — df.nodes can be inserted
     // by hand, so we also enforce this at execution time, but blocking at DSL
     // construction time gives a clearer error to developers.
-    if !crate::ssrf::http_enabled() {
+    let security = crate::HTTP_SECURITY.get();
+    if security == crate::ssrf::HttpSecurity::Disabled {
         pgrx::error!(
-            "df.http() is disabled. Rebuild with the 'http-allow-azure-domains' \
-             Cargo feature to enable outbound HTTP requests."
+            "df.http() is disabled. Configure pg_durable.http_security = 'restricted' \
+             and restart the server to enable outbound HTTP requests."
         );
     }
 
@@ -524,8 +668,8 @@ pub fn http(
     // here surfaces the error before df.start() is ever called.
     // Skip the check when the URL contains variable placeholders ({...}) —
     // substitution happens at execution time so the scheme is not yet known.
-    if !url.contains('{') {
-        if let Err(e) = crate::ssrf::precheck_url_scheme(url) {
+    if endpoint.is_none() && !url.contains('{') {
+        if let Err(e) = crate::ssrf::precheck_url_scheme(url, security) {
             pgrx::error!("{}", e);
         }
     }
@@ -543,13 +687,16 @@ pub fn http(
         pgrx::error!("Timeout must be positive");
     }
 
-    let config = serde_json::json!({
+    let mut config = serde_json::json!({
         "url": url,
         "method": method_upper,
         "body": body,
         "headers": headers.as_ref().map(|h| &h.0),
         "timeout_seconds": timeout_seconds
     });
+    if let Some(server) = endpoint {
+        config["endpoint"] = serde_json::Value::String(server.into());
+    }
 
     Durofut {
         node_type: "HTTP".to_string(),
@@ -595,18 +742,50 @@ pub fn http_multipart(
     headers: default!(Option<pgrx::JsonB>, "NULL"),
     timeout_seconds: default!(i32, "30"),
 ) -> String {
-    // Fail early when no http feature is compiled in — same guard as df.http.
-    if !crate::ssrf::http_enabled() {
+    http_multipart_node(url, method, parts, headers, timeout_seconds, None)
+}
+
+#[pg_extern(name = "http_multipart", schema = "df", requires = ["create_endpoint_type"])]
+pub fn http_multipart_endpoint(
+    url: pgrx::composite_type!("df.http_endpoint"),
+    method: default!(&str, "'POST'"),
+    parts: default!(Option<pgrx::JsonB>, "NULL"),
+    headers: default!(Option<pgrx::JsonB>, "NULL"),
+    timeout_seconds: default!(i32, "30"),
+) -> String {
+    let endpoint = crate::endpoints::EndpointReference::from_tuple(url)
+        .unwrap_or_else(|error| pgrx::error!("{}", error));
+    http_multipart_node(
+        &endpoint.path,
+        method,
+        parts,
+        headers,
+        timeout_seconds,
+        Some(&endpoint.server),
+    )
+}
+
+fn http_multipart_node(
+    url: &str,
+    method: &str,
+    parts: Option<pgrx::JsonB>,
+    headers: Option<pgrx::JsonB>,
+    timeout_seconds: i32,
+    endpoint: Option<&str>,
+) -> String {
+    // Fail early when HTTP is disabled — same guard as df.http.
+    let security = crate::HTTP_SECURITY.get();
+    if security == crate::ssrf::HttpSecurity::Disabled {
         pgrx::error!(
-            "df.http_multipart() is disabled. Rebuild with the 'http-allow-azure-domains' \
-             Cargo feature to enable outbound HTTP requests."
+            "df.http_multipart() is disabled. Configure pg_durable.http_security = 'restricted' \
+             and restart the server to enable outbound HTTP requests."
         );
     }
 
     // Validate URL scheme at DSL time (skip when URL contains variable
     // placeholders — substitution happens at execution time). Mirrors df.http.
-    if !url.contains('{') {
-        if let Err(e) = crate::ssrf::precheck_url_scheme(url) {
+    if endpoint.is_none() && !url.contains('{') {
+        if let Err(e) = crate::ssrf::precheck_url_scheme(url, security) {
             pgrx::error!("{}", e);
         }
     }
@@ -640,13 +819,16 @@ pub fn http_multipart(
     };
     let _ = parts_arr; // shape validated; activity re-parses from the JSON below
 
-    let config = serde_json::json!({
+    let mut config = serde_json::json!({
         "url": url,
         "method": method_upper,
         "parts": parts_value,
         "headers": headers.as_ref().map(|h| &h.0),
         "timeout_seconds": timeout_seconds
     });
+    if let Some(server) = endpoint {
+        config["endpoint"] = serde_json::Value::String(server.into());
+    }
 
     Durofut {
         node_type: "HTTP_MULTIPART".to_string(),
@@ -726,7 +908,7 @@ pub fn signal(instance_id: &str, signal_name: &str, signal_data: default!(&str, 
     // Ownership check: SPI goes through RLS, so this returns false for
     // non-owned instances (the row is invisible to the calling user).
     let exists: bool = Spi::get_one_with_args(
-        "SELECT EXISTS(SELECT 1 FROM df.instances WHERE id = $1)",
+        "SELECT EXISTS(SELECT 1 FROM df.instances WHERE id OPERATOR(pg_catalog.=) $1)",
         &[instance_id.into()],
     )
     .ok()
@@ -768,7 +950,7 @@ const NODE_INSERT_BATCH_SIZE: usize = 1_000;
 /// The claim — not the generation — is the loop tail, so this only ever returns
 /// an ID that `try_claim` confirmed was inserted. On exhaustion it returns an
 /// `Err` rather than a last, unverified candidate (review finding C1).
-fn pick_id_with_retry(
+pub(crate) fn pick_id_with_retry(
     mut generate: impl FnMut() -> String,
     mut try_claim: impl FnMut(&str) -> Result<bool, String>,
     max_attempts: usize,
@@ -805,7 +987,7 @@ fn node_insert_sql(row_count: usize, legacy_login_role: bool) -> String {
         let first = row_index * parameters_per_row + 1;
         if legacy_login_role {
             sql.push_str(&format!(
-                "(${first}, ${}, ${}, ${}, ${}, ${}, ${}, ${}::oid::regrole, ${}::oid::regrole, ${})",
+                "(${first}, ${}, ${}, ${}, ${}, ${}, ${}, ${}::pg_catalog.oid::pg_catalog.regrole, ${}::pg_catalog.oid::pg_catalog.regrole, ${})",
                 first + 1,
                 first + 2,
                 first + 3,
@@ -818,7 +1000,7 @@ fn node_insert_sql(row_count: usize, legacy_login_role: bool) -> String {
             ));
         } else {
             sql.push_str(&format!(
-                "(${first}, ${}, ${}, ${}, ${}, ${}, ${}, ${}::oid::regrole, ${})",
+                "(${first}, ${}, ${}, ${}, ${}, ${}, ${}, ${}::pg_catalog.oid::pg_catalog.regrole, ${})",
                 first + 1,
                 first + 2,
                 first + 3,
@@ -855,7 +1037,7 @@ fn current_user_identity() -> (pgrx::pg_sys::Oid, String) {
 /// error instead of an opaque connection failure later.
 fn require_login_privilege(oid: pgrx::pg_sys::Oid, name: &str, caller: &str) {
     let has_login: bool = match Spi::get_one_with_args(
-        "SELECT rolcanlogin FROM pg_catalog.pg_roles WHERE oid = $1",
+        "SELECT rolcanlogin FROM pg_catalog.pg_roles WHERE oid OPERATOR(pg_catalog.=) $1",
         &[oid.into()],
     ) {
         Ok(Some(has_login)) => has_login,
@@ -877,6 +1059,113 @@ fn require_login_privilege(oid: pgrx::pg_sys::Oid, name: &str, caller: &str) {
              Grant LOGIN to this role or call {} as a role with LOGIN.",
             name,
             caller
+        );
+    }
+}
+
+const INSTANCE_QUOTA_LOCK_CLASS_ID: u32 = 0x5047_4451;
+
+fn acquire_instance_quota_lock(user_oid: pg_sys::Oid) {
+    // SQL advisory-lock functions can only construct sub-IDs 1 and 2. Using 3
+    // keeps other roles from locking a victim's admission key directly.
+    let tag = pg_sys::LOCKTAG {
+        locktag_field1: unsafe { pg_sys::MyDatabaseId.to_u32() },
+        locktag_field2: INSTANCE_QUOTA_LOCK_CLASS_ID,
+        locktag_field3: user_oid.to_u32(),
+        locktag_field4: 3,
+        locktag_type: pg_sys::LockTagType::LOCKTAG_ADVISORY as u8,
+        locktag_lockmethodid: pg_sys::USER_LOCKMETHOD as u8,
+    };
+    let result = unsafe { pg_sys::LockAcquire(&tag, pg_sys::ExclusiveLock as i32, false, false) };
+    if result == pg_sys::LockAcquireResult::LOCKACQUIRE_NOT_AVAIL {
+        pgrx::error!("failed to acquire df.start() admission lock");
+    }
+}
+
+fn current_instance_ids(user_oid: pg_sys::Oid) -> Vec<String> {
+    Spi::connect(|_| unsafe {
+        let mut argtypes = [pg_sys::OIDOID];
+        let plan = pg_sys::SPI_prepare(
+            c"SELECT COALESCE(pg_catalog.array_agg(id::pg_catalog.text),
+                             ARRAY[]::pg_catalog.text[])
+              FROM df.instances
+              WHERE submitted_by OPERATOR(pg_catalog.=) $1::pg_catalog.regrole"
+                .as_ptr(),
+            1,
+            argtypes.as_mut_ptr(),
+        );
+        if plan.is_null() {
+            let status = pg_sys::SPI_result;
+            pgrx::error!("failed to prepare df.start() quota query: SPI result {status}");
+        }
+
+        // Even REPEATABLE READ must see starts committed before we acquired the
+        // admission lock, plus this transaction's own earlier starts. Ordinary
+        // SPI would reuse the transaction snapshot and allow quota bypasses.
+        pg_sys::CommandCounterIncrement();
+        let mut values = [pg_sys::Datum::from(user_oid)];
+        let status = pg_sys::SPI_execute_snapshot(
+            plan,
+            values.as_mut_ptr(),
+            std::ptr::null(),
+            pg_sys::GetLatestSnapshot(),
+            std::ptr::null_mut(),
+            true,
+            false,
+            1,
+        );
+        if status != pg_sys::SPI_OK_SELECT as i32 || pg_sys::SPI_processed != 1 {
+            pgrx::error!("failed to count df.start() instances: SPI result {status}");
+        }
+        let table = pg_sys::SPI_tuptable
+            .as_ref()
+            .unwrap_or_else(|| pgrx::error!("df.start() quota query returned no tuple table"));
+        let mut is_null = false;
+        let datum = pg_sys::SPI_getbinval(*table.vals, table.tupdesc, 1, &mut is_null);
+        Vec::<String>::from_datum(datum, is_null)
+            .unwrap_or_else(|| pgrx::error!("df.start() quota query returned NULL instance IDs"))
+    })
+}
+
+fn enforce_instance_limits(user_oid: pg_sys::Oid, user_name: &str) {
+    let concurrent_limit = crate::MAX_CONCURRENT_PER_USER.get();
+    let instance_limit = crate::MAX_INSTANCES_PER_USER.get();
+    if concurrent_limit == 0 && instance_limit == 0 {
+        return;
+    }
+
+    // Keep the lock until commit/rollback: another backend cannot count our
+    // uncommitted instances. A function-scoped lock would leave a race window.
+    acquire_instance_quota_lock(user_oid);
+
+    let ids = current_instance_ids(user_oid);
+    let (total, active) = crate::client::submission_counts(&ids, user_oid, concurrent_limit > 0)
+        .unwrap_or_else(|e| pgrx::error!("df.start() quota check failed: {e}"));
+    let reject = |count, kind, limit, hint| {
+        ErrorReport::new(
+                PgSqlErrorCode::ERRCODE_CONFIGURATION_LIMIT_EXCEEDED,
+                format!(
+                    "df.start rejected: user \"{user_name}\" has {count} {kind} instances (limit {limit})"
+                ),
+                function_name!(),
+            )
+            .set_hint(hint)
+            .report(PgLogLevel::ERROR);
+    };
+    if instance_limit > 0 && total >= i64::from(instance_limit) {
+        reject(
+            total,
+            "retained",
+            instance_limit,
+            "Wait for terminal history, including rolled-back submissions, to be reconciled, or ask an administrator to adjust retention or raise df.max_instances_per_user. Rollback, completion, or cancellation alone does not free retained capacity.",
+        );
+    }
+    if concurrent_limit > 0 && active >= i64::from(concurrent_limit) {
+        reject(
+            active,
+            "active",
+            concurrent_limit,
+            "Wait for in-flight instances to finish or for cancellation or rollback to be processed, or ask an administrator to raise df.max_concurrent_per_user.",
         );
     }
 }
@@ -907,7 +1196,7 @@ struct NewTransactionStartAdmissionGuard {
 impl Drop for NewTransactionStartAdmissionGuard {
     fn drop(&mut self) {
         let _ = Spi::run_with_args(
-            "SELECT pg_catalog.pg_advisory_unlock($1::int4, $2::int4)",
+            "SELECT pg_catalog.pg_advisory_unlock($1::pg_catalog.int4, $2::pg_catalog.int4)",
             &[NEW_TRANSACTION_START_LOCK_CLASS_ID.into(), self.slot.into()],
         );
     }
@@ -916,7 +1205,7 @@ impl Drop for NewTransactionStartAdmissionGuard {
 fn try_acquire_new_transaction_start_slot(limit: u32) -> Result<Option<i32>, String> {
     for slot in 0..limit {
         match Spi::get_one_with_args::<bool>(
-            "SELECT pg_catalog.pg_try_advisory_lock($1::int4, $2::int4)",
+            "SELECT pg_catalog.pg_try_advisory_lock($1::pg_catalog.int4, $2::pg_catalog.int4)",
             &[
                 NEW_TRANSACTION_START_LOCK_CLASS_ID.into(),
                 (slot as i32).into(),
@@ -1062,7 +1351,10 @@ fn start_in_new_transaction(fut: &str, label: Option<&str>, database: Option<&st
 
     match crate::client::start_in_new_transaction(fut, label, database, &user_name) {
         Ok(id) => id,
-        Err(e) => pgrx::error!("{}", e),
+        Err(e) => {
+            e.report(PgLogLevel::ERROR);
+            unreachable!()
+        }
     }
 }
 
@@ -1082,7 +1374,7 @@ fn start_in_caller_transaction(fut: &str, label: Option<&str>, database: Option<
     // Validate that the target database exists (if specified)
     if let Some(db) = database {
         let exists: bool = match Spi::get_one_with_args(
-            "SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_database WHERE datname = $1)",
+            "SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_database WHERE datname OPERATOR(pg_catalog.=) $1)",
             &[db.into()],
         ) {
             Ok(Some(v)) => v,
@@ -1100,20 +1392,21 @@ fn start_in_caller_transaction(fut: &str, label: Option<&str>, database: Option<
     require_login_privilege(current_user_oid, &current_user_name, "df.start()");
 
     // Reject superuser submission identities unless explicitly enabled.
-    if !crate::types::superuser_instances_enabled() {
-        let is_super = match crate::types::is_role_superuser_oid(current_user_oid) {
-            Ok(v) => v,
-            Err(e) => pgrx::error!("pg_durable: superuser check failed: {}", e),
-        };
-        if is_super {
-            pgrx::error!(
-                "pg_durable: superuser instances are disabled. \
-                 current_user \"{}\" is a superuser, but \
-                 pg_durable.enable_superuser_instances is off. \
-                 Set pg_durable.enable_superuser_instances = on to allow this.",
-                current_user_name
-            );
-        }
+    let is_super = match crate::types::is_role_superuser_oid(current_user_oid) {
+        Ok(v) => v,
+        Err(e) => pgrx::error!("pg_durable: superuser check failed: {}", e),
+    };
+    if is_super && !crate::types::superuser_instances_enabled() {
+        pgrx::error!(
+            "pg_durable: superuser instances are disabled. \
+             current_user \"{}\" is a superuser, but \
+             pg_durable.enable_superuser_instances is off. \
+             Set pg_durable.enable_superuser_instances = on to allow this.",
+            current_user_name
+        );
+    }
+    if !is_super {
+        enforce_instance_limits(current_user_oid, &current_user_name);
     }
 
     fn insert_nodes(
@@ -1200,8 +1493,29 @@ fn start_in_caller_transaction(fut: &str, label: Option<&str>, database: Option<
         Err(e) => pgrx::error!("Invalid durable function graph: {}", e),
     };
 
-    // Reserve the instance ID before inserting nodes so node rows can reference
-    // it. Collisions on the 8-hex ID space are rare, but we reserve via
+    for node in &nodes {
+        if matches!(node.node_type.as_str(), "HTTP" | "HTTP_MULTIPART") {
+            if let Some(config) = node
+                .query
+                .as_deref()
+                .and_then(|query| serde_json::from_str::<serde_json::Value>(query).ok())
+            {
+                validate_http_sink_name(&config)
+                    .unwrap_or_else(|error| pgrx::error!("Invalid HTTP request: {}", error));
+                crate::types::check_http_request_size(&config, true)
+                    .unwrap_or_else(|error| pgrx::error!("Invalid HTTP request: {}", error));
+            }
+        }
+    }
+
+    // Take local relation locks before opening the independent reservation
+    // transaction, so extension DROP cannot hold them while waiting on our ledger.
+    Spi::run("LOCK TABLE ONLY df.instances, ONLY df.nodes IN ACCESS SHARE MODE")
+        .unwrap_or_else(|error| pgrx::error!("Failed to lock instance metadata: {error}"));
+
+    // Reserve the protected ledger ID first, retaining its transaction through
+    // enqueue. Then reserve the local ID before nodes can reference it.
+    // Collisions on the 8-hex ID space are rare, but we reserve via
     // INSERT ... ON CONFLICT (id) DO NOTHING RETURNING id and re-roll on
     // collision so a raw primary-key error never reaches the caller (issue
     // #129). ON CONFLICT arbitration runs against the global id index *below*
@@ -1212,9 +1526,27 @@ fn start_in_caller_transaction(fut: &str, label: Option<&str>, database: Option<
     // referenced root node row is inserted (with that ID) before commit — no
     // post-insert UPDATE is needed (df callers aren't granted UPDATE on
     // root_node).
+    let mut submission = None;
+    #[cfg(any(test, feature = "pg_test"))]
+    let mut reservation_error = None;
     let instance_id = match pick_id_with_retry(
         short_id,
         |candidate| {
+            let reserved = match reserve_submission_id(candidate, current_user_oid) {
+                Ok(Some(reservation)) => Some(reservation),
+                Ok(None) => return Ok(false),
+                Err(error) => {
+                    #[cfg(not(any(test, feature = "pg_test")))]
+                    return Err(error);
+                    // The unit-test server has no worker; preserve the existing
+                    // graph-construction tests and report the enqueue error below.
+                    #[cfg(any(test, feature = "pg_test"))]
+                    {
+                        reservation_error = Some(error);
+                        None
+                    }
+                }
+            };
             let label_arg: DatumWithOid = match label {
                 Some(l) => l.into(),
                 None => DatumWithOid::null::<String>(),
@@ -1226,7 +1558,7 @@ fn start_in_caller_transaction(fut: &str, label: Option<&str>, database: Option<
             let (inst_sql, inst_args): (&str, Vec<DatumWithOid>) = if legacy_login_role {
                 (
                     "INSERT INTO df.instances (id, label, root_node, submitted_by, login_role, database)
-                     VALUES ($1, $2, $3, $4::oid::regrole, $5::oid::regrole, $6)
+                     VALUES ($1, $2, $3, $4::pg_catalog.oid::pg_catalog.regrole, $5::pg_catalog.oid::pg_catalog.regrole, $6)
                      ON CONFLICT (id) DO NOTHING
                      RETURNING id",
                     vec![
@@ -1241,7 +1573,7 @@ fn start_in_caller_transaction(fut: &str, label: Option<&str>, database: Option<
             } else {
                 (
                     "INSERT INTO df.instances (id, label, root_node, submitted_by, database)
-                     VALUES ($1, $2, $3, $4::oid::regrole, $5)
+                     VALUES ($1, $2, $3, $4::pg_catalog.oid::pg_catalog.regrole, $5)
                      ON CONFLICT (id) DO NOTHING
                      RETURNING id",
                     vec![
@@ -1253,12 +1585,19 @@ fn start_in_caller_transaction(fut: &str, label: Option<&str>, database: Option<
                     ],
                 )
             };
-            Spi::connect_mut(
-                |client| match client.update(inst_sql, Some(1), &inst_args) {
-                    Ok(table) => Ok(!table.is_empty()),
-                    Err(e) => Err(format!("{e:?}")),
-                },
-            )
+            let claimed =
+                Spi::connect_mut(
+                    |client| match client.update(inst_sql, Some(1), &inst_args) {
+                        Ok(table) => Ok(!table.is_empty()),
+                        Err(e) => Err(format!("{e:?}")),
+                    },
+                )?;
+            if claimed {
+                submission = reserved;
+            } else if let Some(reserved) = reserved {
+                reserved.rollback()?;
+            }
+            Ok(claimed)
         },
         MAX_ID_ATTEMPTS,
     ) {
@@ -1280,7 +1619,7 @@ fn start_in_caller_transaction(fut: &str, label: Option<&str>, database: Option<
     // compatibility boundary: pre-0.2.0 uses legacy global vars, 0.2.0+ uses
     // owner-scoped vars.
     let vars_query = if owner_scoped_vars_enabled() {
-        "SELECT name, value FROM df.vars WHERE owner = quote_ident(current_user)::regrole"
+        "SELECT name, value FROM df.vars WHERE owner OPERATOR(pg_catalog.=) pg_catalog.quote_ident(current_user)::pg_catalog.regrole"
     } else {
         "SELECT name, value FROM df.vars"
     };
@@ -1303,9 +1642,10 @@ fn start_in_caller_transaction(fut: &str, label: Option<&str>, database: Option<
     // connection before this caller transaction commits. Carry the owning
     // top-level xid so the worker can wait for its actual outcome instead of
     // guessing that a transaction lasting more than a fixed timeout rolled back.
-    let origin_xid = Spi::get_one::<String>("SELECT pg_catalog.pg_current_xact_id()::text")
-        .unwrap_or_else(|e| pgrx::error!("failed to capture df.start() transaction id: {e}"))
-        .unwrap_or_else(|| pgrx::error!("df.start() transaction id is unavailable"));
+    let origin_xid =
+        Spi::get_one::<String>("SELECT pg_catalog.pg_current_xact_id()::pg_catalog.text")
+            .unwrap_or_else(|e| pgrx::error!("failed to capture df.start() transaction id: {e}"))
+            .unwrap_or_else(|| pgrx::error!("df.start() transaction id is unavailable"));
 
     // Start the orchestration via duroxide
     let input = FunctionInput {
@@ -1322,11 +1662,23 @@ fn start_in_caller_transaction(fut: &str, label: Option<&str>, database: Option<
     };
     let input_json = serde_json::to_string(&input).unwrap_or(instance_id.clone());
 
-    if let Err(e) = start_durable_function(
-        crate::orchestrations::execute_function_graph::NAME,
-        &instance_id,
-        &input_json,
-    ) {
+    let start_result = match submission {
+        Some(submission) => submission.enqueue(
+            crate::orchestrations::execute_function_graph::NAME,
+            &input_json,
+        ),
+        None => {
+            #[cfg(not(any(test, feature = "pg_test")))]
+            {
+                Err("Missing protected submission reservation".into())
+            }
+            #[cfg(any(test, feature = "pg_test"))]
+            {
+                Err(reservation_error.unwrap_or_else(|| "Missing submission reservation".into()))
+            }
+        }
+    };
+    if let Err(e) = start_result {
         // Fail fast: the durable engine could not accept the start, so abort the
         // whole df.start() transaction rather than committing an instance row
         // that would never run (a stuck instance nothing recovers). The df rows
@@ -1354,7 +1706,7 @@ pub fn cancel(instance_id: &str, reason: default!(&str, "'Cancelled by user'")) 
     // Ownership check: SPI goes through RLS, so this returns false for
     // non-owned instances (the row is invisible to the calling user).
     let exists: bool = Spi::get_one_with_args(
-        "SELECT EXISTS(SELECT 1 FROM df.instances WHERE id = $1)",
+        "SELECT EXISTS(SELECT 1 FROM df.instances WHERE id OPERATOR(pg_catalog.=) $1)",
         &[instance_id.into()],
     )
     .ok()
@@ -1376,7 +1728,8 @@ pub fn cancel(instance_id: &str, reason: default!(&str, "'Cancelled by user'")) 
     // User has column-level UPDATE on (status, updated_at) with RLS restricting to own rows.
     Spi::run_with_args(
         "UPDATE df.instances SET status = 'cancelled', updated_at = pg_catalog.now() \
-         WHERE id = $1 AND status NOT IN ('completed', 'failed', 'cancelled')",
+         WHERE id OPERATOR(pg_catalog.=) $1 \
+           AND status OPERATOR(pg_catalog.<>) ALL (ARRAY['completed', 'failed', 'cancelled'])",
         &[instance_id.into()],
     )
     .unwrap_or_else(|e| warning!("Failed to update instance status: {e}"));
@@ -1388,7 +1741,7 @@ pub fn cancel(instance_id: &str, reason: default!(&str, "'Cancelled by user'")) 
 #[pg_extern(schema = "df")]
 pub fn status(instance_id: &str) -> Option<String> {
     Spi::get_one_with_args::<String>(
-        "SELECT status FROM df.instances WHERE id = $1",
+        "SELECT status FROM df.instances WHERE id OPERATOR(pg_catalog.=) $1",
         &[instance_id.into()],
     )
     .ok()
@@ -1409,10 +1762,10 @@ pub fn run(instance_id: default!(Option<&str>, "NULL")) -> String {
 #[pg_extern(schema = "df")]
 pub fn result(instance_id: &str) -> Option<String> {
     Spi::get_one_with_args::<String>(
-        r#"SELECT result::text FROM df.nodes
-           WHERE instance_id = $1
-             AND id = (SELECT root_node FROM df.instances WHERE id = $1)
-             AND status = 'completed'"#,
+        r#"SELECT result::pg_catalog.text FROM df.nodes
+           WHERE instance_id OPERATOR(pg_catalog.=) $1
+             AND id OPERATOR(pg_catalog.=) (SELECT root_node FROM df.instances WHERE id OPERATOR(pg_catalog.=) $1)
+             AND status OPERATOR(pg_catalog.=) 'completed'"#,
         &[instance_id.into()],
     )
     .ok()
@@ -1474,7 +1827,7 @@ pub fn await_instance(
     loop {
         // Query instance status
         let status: Option<String> = Spi::get_one_with_args(
-            "SELECT status FROM df.instances WHERE id = $1",
+            "SELECT status FROM df.instances WHERE id OPERATOR(pg_catalog.=) $1",
             &[instance_id.into()],
         )
         .map_err(|e| format!("Failed to query status: {:?}", e))?;
@@ -1536,8 +1889,11 @@ mod tests {
         assert!(sql.starts_with(
             "INSERT INTO df.nodes (id, instance_id, node_type, query, result_name, left_node, right_node, submitted_by, database) VALUES "
         ));
-        assert!(sql.contains("($1, $2, $3, $4, $5, $6, $7, $8::oid::regrole, $9)"));
-        assert!(sql.contains("($10, $11, $12, $13, $14, $15, $16, $17::oid::regrole, $18)"));
+        assert!(sql
+            .contains("($1, $2, $3, $4, $5, $6, $7, $8::pg_catalog.oid::pg_catalog.regrole, $9)"));
+        assert!(sql.contains(
+            "($10, $11, $12, $13, $14, $15, $16, $17::pg_catalog.oid::pg_catalog.regrole, $18)"
+        ));
         assert!(!sql.contains("login_role"));
     }
 
@@ -1549,10 +1905,10 @@ mod tests {
             "INSERT INTO df.nodes (id, instance_id, node_type, query, result_name, left_node, right_node, submitted_by, login_role, database) VALUES "
         ));
         assert!(
-            sql.contains("($1, $2, $3, $4, $5, $6, $7, $8::oid::regrole, $9::oid::regrole, $10)")
+            sql.contains("($1, $2, $3, $4, $5, $6, $7, $8::pg_catalog.oid::pg_catalog.regrole, $9::pg_catalog.oid::pg_catalog.regrole, $10)")
         );
         assert!(sql.contains(
-            "($11, $12, $13, $14, $15, $16, $17, $18::oid::regrole, $19::oid::regrole, $20)"
+            "($11, $12, $13, $14, $15, $16, $17, $18::pg_catalog.oid::pg_catalog.regrole, $19::pg_catalog.oid::pg_catalog.regrole, $20)"
         ));
     }
 
