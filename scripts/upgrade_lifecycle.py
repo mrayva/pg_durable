@@ -74,6 +74,30 @@ def literal(value):
     return ("E" if "\\" in value else "") + "'" + escaped + "'"
 
 
+def pgrx_pin(source):
+    """The exact pgrx version a source tree pins, e.g. '0.17.0' from pgrx = "=0.17.0"."""
+    dependency = tomllib.loads((source / "Cargo.toml").read_text())["dependencies"]["pgrx"]
+    requirement = dependency["version"] if isinstance(dependency, dict) else dependency
+    return requirement.lstrip("=^~ ")
+
+
+def cargo_pgrx_env(source, output, env, log):
+    """cargo-pgrx must be exactly the pgrx version a tree pins. If the installed one
+    differs (the previous release predates a pgrx bump), install the matching one
+    into a private root and put it first on PATH."""
+    wanted = pgrx_pin(source)
+    installed = subprocess.run(["cargo", "pgrx", "--version"], env=env, text=True,
+                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout.split()
+    if installed and installed[-1] == wanted:
+        return env
+    root = output / "cargo-pgrx"
+    print(f"Installing cargo-pgrx {wanted} for {source}", flush=True)
+    subprocess.run(["cargo", "install", "cargo-pgrx", "--version", wanted, "--locked",
+                    "--root", str(root)], cwd=source, env=env, check=True,
+                   stdout=log, stderr=subprocess.STDOUT)
+    return dict(env, PATH=f"{root / 'bin'}{os.pathsep}{env.get('PATH', '')}")
+
+
 def build(source, output, pg_config, pg_major):
     output.mkdir()
     lock = source / "Cargo.lock"
@@ -86,6 +110,7 @@ def build(source, output, pg_config, pg_major):
     print(f"Building {source}; log: {output / 'build.log'}", flush=True)
     try:
         with (output / "build.log").open("w") as log:
+            env = cargo_pgrx_env(source, output, env, log)
             for command in (
                 ["cargo", "metadata", "--locked", "--format-version", "1", *manifest, *features],
                 ["cargo", "pgrx", "package", "--debug", "--pg-config", str(pg_config),
