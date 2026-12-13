@@ -329,7 +329,8 @@ class LifecycleTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "did not relocate"):
                 lifecycle.install(Path("/package"), Path("/private/postgres"))
 
-    def test_build_rejects_lockfile_mutation(self):
+    @patch.object(lifecycle, "cargo_pgrx_env", side_effect=lambda source, output, env, log: env)
+    def test_build_rejects_lockfile_mutation(self, _env):
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory)
             lock = source / "Cargo.lock"
@@ -340,7 +341,8 @@ class LifecycleTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "changed the pinned lockfile"):
                     lifecycle.build(source, source / "output", Path("/pg_config"), "17")
 
-    def test_build_explicitly_selects_release_manifest_and_pg_version(self):
+    @patch.object(lifecycle, "cargo_pgrx_env", side_effect=lambda source, output, env, log: env)
+    def test_build_explicitly_selects_release_manifest_and_pg_version(self, _env):
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory)
             (source / "Cargo.lock").write_text("original")
@@ -353,6 +355,33 @@ class LifecycleTests(unittest.TestCase):
                 self.assertEqual(command[command.index("--features") + 1], "pg18")
                 self.assertNotEqual(call.kwargs["env"]["CARGO_TARGET_DIR"],
                                     str(lifecycle.PROJECT / "target"))
+
+    def _pinned_source(self, directory, version):
+        source = Path(directory)
+        (source / "Cargo.toml").write_text(f'[dependencies]\npgrx = "={version}"\n')
+        return source
+
+    def test_cargo_pgrx_env_keeps_matching_installed_version(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = self._pinned_source(directory, "0.17.0")
+            env = {"PATH": "/usr/bin"}
+            with patch.object(subprocess, "run") as run:
+                run.return_value = Mock(stdout="cargo-pgrx 0.17.0\n")
+                self.assertEqual(lifecycle.cargo_pgrx_env(source, source / "out", env, None), env)
+            self.assertEqual(run.call_count, 1)
+
+    def test_cargo_pgrx_env_installs_pinned_version_when_different(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = self._pinned_source(directory, "0.16.1")
+            out = source / "out"
+            with patch.object(subprocess, "run") as run:
+                run.return_value = Mock(stdout="cargo-pgrx 0.17.0\n")
+                env = lifecycle.cargo_pgrx_env(source, out, {"PATH": "/usr/bin"}, None)
+            install = run.call_args_list[1].args[0]
+            self.assertEqual(install[:3], ["cargo", "install", "cargo-pgrx"])
+            self.assertEqual(install[install.index("--version") + 1], "0.16.1")
+            self.assertEqual(install[install.index("--root") + 1], str(out / "cargo-pgrx"))
+            self.assertTrue(env["PATH"].startswith(str(out / "cargo-pgrx" / "bin")))
 
 
 if __name__ == "__main__":
